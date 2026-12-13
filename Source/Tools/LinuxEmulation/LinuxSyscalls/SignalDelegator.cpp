@@ -509,7 +509,6 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   uint32_t eflags = CTX->ReconstructCompactedEFLAGS(Thread, false, nullptr, 0);
 
   // Fetch the current guest signal mask so we can pass it to the signal frame setup functions
-  auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
   uint64_t GuestSigMask = ThreadObject->SignalInfo.CurrentSignalMask.Val;
 
   if (Is64BitMode) {

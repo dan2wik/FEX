@@ -188,26 +188,26 @@ namespace {
   void BuildRegs(const FEXCore::Core::CpuStateFrame* Frame, uint64_t Nr, bool Entry, uint64_t Ret, uint64_t* X) {
     using namespace FEXCore::X86State;
     const auto& S = Frame->State;
-    X[R15] = S.gregs[REG_R15];
-    X[R14] = S.gregs[REG_R14];
-    X[R13] = S.gregs[REG_R13];
-    X[R12] = S.gregs[REG_R12];
-    X[Rbp] = S.gregs[REG_RBP];
-    X[Rbx] = S.gregs[REG_RBX];
+    X[R15] = S.gregs[FEXCore::X86State::REG_R15];
+    X[R14] = S.gregs[FEXCore::X86State::REG_R14];
+    X[R13] = S.gregs[FEXCore::X86State::REG_R13];
+    X[R12] = S.gregs[FEXCore::X86State::REG_R12];
+    X[Rbp] = S.gregs[FEXCore::X86State::REG_RBP];
+    X[Rbx] = S.gregs[FEXCore::X86State::REG_RBX];
     X[R11] = UserFlags; // `syscall` leaves RFLAGS in r11
-    X[R10] = S.gregs[REG_R10];
-    X[R9] = S.gregs[REG_R9];
-    X[R8] = S.gregs[REG_R8];
+    X[R10] = S.gregs[FEXCore::X86State::REG_R10];
+    X[R9] = S.gregs[FEXCore::X86State::REG_R9];
+    X[R8] = S.gregs[FEXCore::X86State::REG_R8];
     X[Rax] = Entry ? static_cast<uint64_t>(-ENOSYS) : Ret;
-    X[Rcx] = S.gregs[REG_RCX];
-    X[Rdx] = S.gregs[REG_RDX];
-    X[Rsi] = S.gregs[REG_RSI];
-    X[Rdi] = S.gregs[REG_RDI];
+    X[Rcx] = S.gregs[FEXCore::X86State::REG_RCX];
+    X[Rdx] = S.gregs[FEXCore::X86State::REG_RDX];
+    X[Rsi] = S.gregs[FEXCore::X86State::REG_RSI];
+    X[Rdi] = S.gregs[FEXCore::X86State::REG_RDI];
     X[OrigRax] = Nr;
-    X[Rip] = S.gregs[REG_RCX] ? S.gregs[REG_RCX] : S.rip; // `syscall` leaves the return address in rcx
+    X[Rip] = S.gregs[FEXCore::X86State::REG_RCX] ? S.gregs[FEXCore::X86State::REG_RCX] : S.rip; // `syscall` leaves the return address in rcx
     X[Cs] = UserCodeSegment;
     X[Eflags] = UserFlags;
-    X[Rsp] = S.gregs[REG_RSP];
+    X[Rsp] = S.gregs[FEXCore::X86State::REG_RSP];
     X[Ss] = UserStackSegment;
     X[FsBase] = S.fs_cached;
     X[GsBase] = S.gs_cached;
@@ -256,7 +256,7 @@ namespace {
     }
 
     // user_regs_struct slot -> FEX gpr index (r11 and rax are special cased)
-    static constexpr int Map[15] = {REG_R15, REG_R14, REG_R13, REG_R12, REG_RBP, REG_RBX, -1, REG_R10, REG_R9, REG_R8, -1, REG_RCX, REG_RDX, REG_RSI, REG_RDI};
+    static constexpr int Map[15] = {FEXCore::X86State::REG_R15, FEXCore::X86State::REG_R14, FEXCore::X86State::REG_R13, FEXCore::X86State::REG_R12, FEXCore::X86State::REG_RBP, FEXCore::X86State::REG_RBX, -1, FEXCore::X86State::REG_R10, FEXCore::X86State::REG_R9, FEXCore::X86State::REG_R8, -1, FEXCore::X86State::REG_RCX, FEXCore::X86State::REG_RDX, FEXCore::X86State::REG_RSI, FEXCore::X86State::REG_RDI};
     auto& State = Frame->State;
     uint64_t Override = NoOverride;
     for (unsigned i = 0; i < NumUserRegs; ++i) {
@@ -271,7 +271,7 @@ namespace {
       } else if (i == Rip) {
         PendingRip = V;
       } else if (i == Rsp) {
-        State.gregs[REG_RSP] = V;
+        State.gregs[FEXCore::X86State::REG_RSP] = V;
       } else if (i == FsBase) {
         State.fs_cached = V;
       } else if (i == GsBase) {
@@ -285,7 +285,7 @@ namespace {
       // cs/ss/eflags/ds/es/fs/gs and orig_rax (handled below) are accepted and ignored
     }
     if (Entry && (Dirty & (1ULL << OrigRax))) {
-      State.gregs[REG_RAX] = S.Regs[OrigRax]; // on Linux orig_rax selects the syscall that runs
+      State.gregs[FEXCore::X86State::REG_RAX] = S.Regs[OrigRax]; // on Linux orig_rax selects the syscall that runs
     }
     S.DirtyMask = 0;
     return Override;
