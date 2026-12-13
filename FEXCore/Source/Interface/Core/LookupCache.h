@@ -174,6 +174,9 @@ public:
     uintptr_t GuestCode;
   };
 
+  // The L1 index is (Address ^ (Address >> L1_HASH_SHIFT)), so 16-byte aligned targets still use every slot.
+  constexpr static uint32_t L1_HASH_SHIFT = 4;
+
   LookupCache(FEXCore::Context::ContextImpl* CTX);
   ~LookupCache();
 
@@ -186,7 +189,7 @@ public:
 
   uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
     // Try L1, no lock needed
-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
+    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Index(Address)];
     if (L1Entry.GuestCode == Address) {
       return L1Entry.HostCode;
     }
@@ -325,7 +328,7 @@ public:
   // Invalidates L1/L2 for a given guest block
   void InvalidateCache(uint64_t Address, const LookupCacheWriteLockToken& lk) {
     // Do L1
-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
+    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Index(Address)];
     if (L1Entry.GuestCode == Address) {
       L1Entry.GuestCode = 0;
       // Leave L1Entry.HostCode as is, so that concurrent lookups won't read a null pointer
@@ -404,8 +407,13 @@ public:
   }
 
 private:
+  // Hashes a guest address to an L1 slot, the JIT and dispatcher lookups must compute the same index.
+  uint64_t L1Index(uint64_t Address) const {
+    return (Address ^ (Address >> L1_HASH_SHIFT)) & L1PointerMask;
+  }
+
   void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[GuestAddress & L1PointerMask];
+    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Index(GuestAddress)];
     L1Entry.GuestCode = GuestAddress;
     L1Entry.HostCode = HostCode;
   }
