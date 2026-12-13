@@ -11,8 +11,10 @@
 #include <FEXCore/Utils/FileLoading.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
+#include <FEXCore/Utils/Threads.h>
 
 #include <charconv>
+#include <pthread.h>
 #include <sys/stat.h>
 
 namespace CodeSize {
@@ -86,6 +88,7 @@ private:
   InstructionData CurrentStats {};
 
   ssize_t HeaderSize {-1};
+  bool FullFunction {getenv("FEXBENCH_FULLFN") != nullptr};
 
   void* CodeStart {};
   constexpr static size_t MAX_CODE_SIZE = 512 * 1024 * 1024;
@@ -138,9 +141,18 @@ bool CodeSizeValidation::ParseMessage(const char* Message) {
     if (HeaderSize != -1) {
       CurrentStats.second.erase(CurrentStats.second.begin(), CurrentStats.second.begin() + HeaderSize);
     }
-    // Find the first `udf #0x420f` and remove everything from that point onward.
-    auto EraseBegin = std::find(CurrentStats.second.begin(), CurrentStats.second.end(), "udf #0x420f");
-    CurrentStats.second.erase(EraseBegin, CurrentStats.second.end());
+    if (FullFunction) {
+      // Keep every block of a multiblock function, cut at the last `udf #0x420f` and drop the inner markers.
+      auto Last = std::find(CurrentStats.second.rbegin(), CurrentStats.second.rend(), "udf #0x420f");
+      if (Last != CurrentStats.second.rend()) {
+        CurrentStats.second.erase(std::prev(Last.base()), CurrentStats.second.end());
+      }
+      std::erase(CurrentStats.second, "udf #0x420f");
+    } else {
+      // Find the first `udf #0x420f` and remove everything from that point onward.
+      auto EraseBegin = std::find(CurrentStats.second.begin(), CurrentStats.second.end(), "udf #0x420f");
+      CurrentStats.second.erase(EraseBegin, CurrentStats.second.end());
+    }
     CurrentStats.first.HostCodeInstructions = CurrentStats.second.size();
     return false;
   }
@@ -192,6 +204,36 @@ void CodeSizeValidation::CalculateBaseStats(FEXCore::Context::Context* CTX, FEXC
 
 static CodeSizeValidation* Validation {};
 } // namespace CodeSize
+
+namespace BenchThreads {
+// Minimal pthread backend so FEXCore can start internal threads such as the DiskCache writer.
+class PThread final : public FEXCore::Threads::Thread {
+public:
+  PThread(FEXCore::Threads::ThreadFunc Func, void* Arg) {
+    pthread_create(&Handle, nullptr, Func, Arg);
+  }
+  bool joinable() override {
+    return true;
+  }
+  bool join(void** Ret) override {
+    return pthread_join(Handle, Ret) == 0;
+  }
+  bool detach() override {
+    return pthread_detach(Handle) == 0;
+  }
+  bool IsSelf() override {
+    return pthread_equal(Handle, pthread_self());
+  }
+private:
+  pthread_t Handle {};
+};
+
+static fextl::unique_ptr<FEXCore::Threads::Thread> Create(FEXCore::Threads::ThreadFunc Func, void* Arg, FEXCore::Threads::Flags, const char*) {
+  return fextl::make_unique<PThread>(Func, Arg);
+}
+
+static void CleanupAfterFork() { }
+} // namespace BenchThreads
 
 void MsgHandler(LogMan::DebugLevels Level, const char* Message) {
   const char* CharLevel {LogMan::DebugLevelStr(Level)};
@@ -489,7 +531,8 @@ public:
   }
 
   FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) override {
-    return {0, UINT64_MAX, true};
+    // FEXBENCH_READONLY models code from a read-only file mapping like most game code.
+    return {0, UINT64_MAX, getenv("FEXBENCH_READONLY") == nullptr};
   }
 };
 } // namespace
@@ -503,6 +546,7 @@ int main(int argc, char** argv, char** const envp) {
 
   LogMan::Throw::InstallHandler(AssertHandler);
   LogMan::Msg::InstallHandler(MsgHandler);
+  FEXCore::Threads::Thread::SetInternalPointers({.CreateThread = BenchThreads::Create, .CleanupAfterFork = BenchThreads::CleanupAfterFork});
   FEXCore::Config::Initialize();
   FEXCore::Config::Load();
 
@@ -715,8 +759,29 @@ int main(int argc, char** argv, char** const envp) {
     FEXCore::Config::Set(FEXCore::Config::ConfigOption::CONFIG_MEMCPYSETTSOENABLED, "0");
   }
 
-  // Always enable preserve_all abi.
-  HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLEPRESERVEALLABI);
+  // Benchmark overrides for options that this tool otherwise forces.
+  if (getenv("FEXBENCH_TELEMETRY")) {
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLETELEMETRY, "0");
+  }
+  if (const char* Value = getenv("FEXBENCH_TSO")) {
+    FEXCore::Config::Set(FEXCore::Config::ConfigOption::CONFIG_TSOENABLED, Value);
+  }
+  if (const char* Value = getenv("FEXBENCH_VECTORTSO")) {
+    FEXCore::Config::Set(FEXCore::Config::ConfigOption::CONFIG_VECTORTSOENABLED, Value);
+  }
+  if (const char* Value = getenv("FEXBENCH_MEMCPYSETTSO")) {
+    FEXCore::Config::Set(FEXCore::Config::ConfigOption::CONFIG_MEMCPYSETTSOENABLED, Value);
+  }
+  if (getenv("FEXBENCH_NOAVX")) {
+    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLEAVX);
+  }
+
+  // Always enable preserve_all abi unless the benchmark asks for the default ABI.
+  if (getenv("FEXBENCH_NOPRESERVEALL")) {
+    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLEPRESERVEALLABI);
+  } else {
+    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLEPRESERVEALLABI);
+  }
 
   FEXCore::Config::Set(FEXCore::Config::CONFIG_HOSTFEATURES, fextl::fmt::format("{}", HostFeatureControl));
   FEXCore::Config::Set(FEXCore::Config::CONFIG_FORCESVEWIDTH, fextl::fmt::format("{}", SVEWidth));
