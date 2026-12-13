@@ -14,6 +14,5 @@ synchronous-signal-block.64
 ### Failing Tests ###
 ###
 
-# Disabled since FEX's FaultSafeMemcpy is intentionally stub-implemented
+# The 32-bit syscall handlers do not use the fault-safe accessors yet
 syscalls_efault.32
-syscalls_efault.64

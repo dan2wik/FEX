@@ -7,6 +7,7 @@ $end_info$
 */
 
 #include "LinuxSyscalls/SignalDelegator.h"
+#include "LinuxSyscalls/Syscalls.h"
 
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/SignalDelegator.h>
@@ -14,11 +15,15 @@ $end_info$
 #include <FEXCore/Utils/ArchHelpers/Arm64.h>
 #include <FEXCore/Utils/FPState.h>
 #include <FEXCore/Utils/MathUtils.h>
+#include <FEXCore/Utils/SignalScopeGuards.h>
 
+#include <algorithm>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
+#include <unistd.h>
 
 namespace FEX::HLE {
 constexpr uint32_t X86_SA_RESTORER = 0x04000000;
@@ -106,19 +111,48 @@ template<typename T>
 static void SetXStateInfo(T* xstate, bool is_avx_enabled) {
   auto* fpstate = &xstate->fpstate;
 
-  fpstate->sw_reserved.magic1 = is_avx_enabled ? FEXCore::x86_64::fpx_sw_bytes::FP_XSTATE_MAGIC_1 : 0;
-  fpstate->sw_reserved.extended_size = is_avx_enabled ? sizeof(T) : 0;
+  // The kernel writes these software bytes on every 64-bit frame (save_sw_bytes()); whether an XSAVE area with its
+  // header and FP_XSTATE_MAGIC2 trailer follows is keyed off use_xsave() (X86_FEATURE_XSAVE), not off AVX: a CPU with
+  // only x87/SSE enabled (XCR0 = 0x3) still gets an xstate frame.
+  fpstate->sw_reserved.magic1 = FEXCore::x86_64::fpx_sw_bytes::FP_XSTATE_MAGIC_1;
 
   fpstate->sw_reserved.xfeatures |= FEXCore::x86_64::fpx_sw_bytes::FEATURE_FP | FEXCore::x86_64::fpx_sw_bytes::FEATURE_SSE;
   if (is_avx_enabled) {
     fpstate->sw_reserved.xfeatures |= FEXCore::x86_64::fpx_sw_bytes::FEATURE_YMM;
   }
 
-  fpstate->sw_reserved.xstate_size = fpstate->sw_reserved.extended_size;
+  if constexpr (std::is_same_v<T, FEXCore::x86_64::xstate>) {
+    if (!is_avx_enabled) {
+      // FEX advertises XSAVE only together with AVX (CPUID.cpp), and SetupFrame_x64 then reserves only the 512-byte
+      // FXSAVE area. This is the kernel's !use_xsave() frame: sw_reserved describes the FXSAVE area (user_size = 512),
+      // and save_xstate_epilog() returns before writing an xsave header or FP_XSTATE_MAGIC2 -- which would land past
+      // the reservation, on the host stack pointer stored above it.
+      fpstate->sw_reserved.xstate_size = sizeof(FEXCore::x86_64::_libc_fpstate);
+      fpstate->sw_reserved.extended_size = sizeof(FEXCore::x86_64::_libc_fpstate) + sizeof(uint32_t);
+      return;
+    }
 
-  if (is_avx_enabled) {
-    xstate->xstate_hdr.xfeatures = 0;
-    xstate->magic2.magic = FEXCore::x86_64::fpx_sw_bytes::FP_XSTATE_MAGIC_2;
+    // user_size is the state the kernel actually saves: the legacy FXSAVE area, the xsave header and the ymmh region.
+    // It is deliberately NOT sizeof(T): FEX's struct has a trailing magic2 member that is not part of the user state,
+    // so sizeof(T) would put the trailer 8 bytes late.
+    const uint32_t UserSize = offsetof(FEXCore::x86_64::xstate, ymmh) + sizeof(FEXCore::x86_64::ymmh_state);
+    fpstate->sw_reserved.xstate_size = UserSize;
+    fpstate->sw_reserved.extended_size = UserSize + sizeof(uint32_t); // + FP_XSTATE_MAGIC2_SIZE
+
+    // The xsave header's xfeatures carries the same mask (the kernel ORs the legacy FP/SSE bits in before writing).
+    xstate->xstate_hdr.xfeatures = fpstate->sw_reserved.xfeatures;
+
+    // FP_XSTATE_MAGIC2 sits immediately after the user state, i.e. at fpstate + user_size.
+    *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(fpstate) + UserSize) =
+      FEXCore::x86_64::fpx_sw_bytes::FP_XSTATE_MAGIC_2;
+  } else {
+    // ia32 compat frame: keep the existing layout.
+    fpstate->sw_reserved.extended_size = is_avx_enabled ? sizeof(T) : 0;
+    fpstate->sw_reserved.xstate_size = fpstate->sw_reserved.extended_size;
+    if (is_avx_enabled) {
+      xstate->xstate_hdr.xfeatures = 0;
+      xstate->magic2.magic = FEXCore::x86_64::fpx_sw_bytes::FP_XSTATE_MAGIC_2;
+    }
   }
 }
 
@@ -127,14 +161,33 @@ void SignalDelegator::RestoreFrame_x64(FEXCore::Core::InternalThreadState* Threa
   auto* guest_uctx = reinterpret_cast<FEXCore::x86_64::ucontext_t*>(Context->UContextLocation);
   [[maybe_unused]] auto* guest_siginfo = reinterpret_cast<siginfo_t*>(Context->SigInfoLocation);
 
-  // If the guest modified the RIP then we need to take special precautions here
-  if (Context->OriginalRIP != guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_RIP] || Context->FaultToTopAndGeneratedException) {
+  // The frame's EFLAGS is authoritative on rt_sigreturn, even when the RIP is unchanged.
+  // Linux restores the flags the handler left in uc_mcontext (FIX_EFLAGS in
+  // arch/x86/include/asm/sighandling.h covers TF/DF/AC/RF): clearing TF there stops
+  // single-stepping, leaving it set keeps it going, one trap per instruction. Only
+  // restoring the interrupted flags when the RIP changed is what let a handler's TF
+  // clear be ignored.
+  CTX->SetFlagsFromCompactedEFLAGS(Thread, guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_EFL]);
+
+  // If the guest modified the RIP then we need to take special precautions here. A seccomp or Syscall User Dispatch
+  // trap frame always does: the interrupted host context is the C++ half of the syscall handler that raised the trap,
+  // which is abandoned rather than resumed, and a handler that moves rip back onto the `syscall` to retry it (Wine's
+  // native-syscall path for EAC: rip -= 2) makes the frame's RIP equal OriginalRIP again.
+  if (Context->OriginalRIP != guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_RIP] || Context->FaultToTopAndGeneratedException ||
+      Context->SeccompTrapRIP) {
 
     // Restore previous `InSyscallInfo` structure.
     Frame->InSyscallInfo = Context->InSyscallInfo;
 
     // Hack! Go back to the top of the dispatcher top
     // This is only safe inside the JIT rather than anything outside of it
+    // RestoreContext put back the host stack pointer of the interrupted code. When that was the C++ half of a syscall
+    // handler (a seccomp trap is raised from inside it), its frames are abandoned here, not resumed, so the dispatcher
+    // goes back to the stack level the interrupted guest code was running at: otherwise every such sigreturn leaks them
+    // and the host stack overflows after a few thousand signals.
+    if (!(Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT)) {
+      ArchHelpers::Context::SetSp(ucontext, Context->SavedJITStackSP ? Context->SavedJITStackSP : Frame->ReturningStackLocation);
+    }
     ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);
     ArchHelpers::Context::SetFillSRASingleInst(ucontext, false);
     // Set our state register to point to our guest thread data
@@ -149,9 +202,6 @@ void SignalDelegator::RestoreFrame_x64(FEXCore::Core::InternalThreadState* Threa
 
     Frame->State.cs_cached = Frame->State.CalculateGDTBase(*Frame->State.GetSegmentFromIndex(Frame->State, Frame->State.cs_idx));
     Frame->State.ss_cached = Frame->State.CalculateGDTBase(*Frame->State.GetSegmentFromIndex(Frame->State, Frame->State.ss_idx));
-
-    // XXX: Full context setting
-    CTX->SetFlagsFromCompactedEFLAGS(Thread, guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_EFL]);
 
 #define COPY_REG(x) Frame->State.gregs[FEXCore::X86State::REG_##x] = guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_##x];
     COPY_REG(R8);
@@ -214,12 +264,19 @@ void SignalDelegator::RestoreFrame_ia32(FEXCore::Core::InternalThreadState* Thre
                                         FEXCore::Core::CpuStateFrame* Frame, void* ucontext, uint64_t* GuestSigMask) {
   SigFrame_i32* guest_uctx = reinterpret_cast<SigFrame_i32*>(Context->UContextLocation);
   // If the guest modified the RIP then we need to take special precautions here
-  if (Context->OriginalRIP != guest_uctx->sc.ip || Context->FaultToTopAndGeneratedException) {
+  if (Context->OriginalRIP != guest_uctx->sc.ip || Context->FaultToTopAndGeneratedException || Context->SeccompTrapRIP) {
     // Restore previous `InSyscallInfo` structure.
     Frame->InSyscallInfo = Context->InSyscallInfo;
 
     // Hack! Go back to the top of the dispatcher top
     // This is only safe inside the JIT rather than anything outside of it
+    // RestoreContext put back the host stack pointer of the interrupted code. When that was the C++ half of a syscall
+    // handler (a seccomp trap is raised from inside it), its frames are abandoned here, not resumed, so the dispatcher
+    // goes back to the stack level the interrupted guest code was running at: otherwise every such sigreturn leaks them
+    // and the host stack overflows after a few thousand signals.
+    if (!(Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT)) {
+      ArchHelpers::Context::SetSp(ucontext, Context->SavedJITStackSP ? Context->SavedJITStackSP : Frame->ReturningStackLocation);
+    }
     ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);
     ArchHelpers::Context::SetFillSRASingleInst(ucontext, false);
     // Set our state register to point to our guest thread data
@@ -297,13 +354,21 @@ void SignalDelegator::RestoreRTFrame_ia32(FEXCore::Core::InternalThreadState* Th
                                           FEXCore::Core::CpuStateFrame* Frame, void* ucontext, uint64_t* GuestSigMask) {
   RTSigFrame_i32* guest_uctx = reinterpret_cast<RTSigFrame_i32*>(Context->UContextLocation);
   // If the guest modified the RIP then we need to take special precautions here
-  if (Context->OriginalRIP != guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_EIP] || Context->FaultToTopAndGeneratedException) {
+  if (Context->OriginalRIP != guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_EIP] || Context->FaultToTopAndGeneratedException ||
+      Context->SeccompTrapRIP) {
 
     // Restore previous `InSyscallInfo` structure.
     Frame->InSyscallInfo = Context->InSyscallInfo;
 
     // Hack! Go back to the top of the dispatcher top
     // This is only safe inside the JIT rather than anything outside of it
+    // RestoreContext put back the host stack pointer of the interrupted code. When that was the C++ half of a syscall
+    // handler (a seccomp trap is raised from inside it), its frames are abandoned here, not resumed, so the dispatcher
+    // goes back to the stack level the interrupted guest code was running at: otherwise every such sigreturn leaks them
+    // and the host stack overflows after a few thousand signals.
+    if (!(Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT)) {
+      ArchHelpers::Context::SetSp(ucontext, Context->SavedJITStackSP ? Context->SavedJITStackSP : Frame->ReturningStackLocation);
+    }
     ArchHelpers::Context::SetPc(ucontext, Config.AbsoluteLoopTopAddressFillSRA);
     ArchHelpers::Context::SetFillSRASingleInst(ucontext, false);
     // Set our state register to point to our guest thread data
@@ -377,10 +442,57 @@ void SignalDelegator::RestoreRTFrame_ia32(FEXCore::Core::InternalThreadState* Th
   }
 }
 
+// True when every page the signal frame can touch is writable in the guest address space. The frame is written with
+// plain stores, so a page that is not mapped -- or mapped read-only -- would fault inside FEX's own host signal
+// handler. The guest VMA table already describes exactly that address space (it is what the SIGSEGV handler consults
+// to decide whether a fault is the guest's), so use it rather than probing with a load/store: a probe faults inside
+// the nested signal handler, where the fault-safe accessor that would consume it is not reached. [Begin, End) is the
+// region; End is exclusive.
+static bool GuestFrameWritable(uint64_t Begin, uint64_t End) {
+  if (End < Begin) {
+    // The arithmetic wrapped: the stack pointer is not a plausible address at all.
+    return false;
+  }
+
+  auto& VMATracking = FEX::HLE::_SyscallHandler->VMATracking;
+
+  constexpr uint64_t PageSize = 4096;
+  // A signal frame is a few KiB; bound the walk so a pathological pointer cannot spin here.
+  constexpr uint64_t MaxPages = 4096;
+  const uint64_t FirstPage = Begin & ~(PageSize - 1);
+  const uint64_t LastPage = End & ~(PageSize - 1);
+
+  // The SIGSEGV handler takes this same lock; masking signals around it is the established pattern for reading the
+  // table at a point where a signal could arrive.
+  auto lk = FEXCore::MaskSignalsAndLockMutex<std::shared_lock>(VMATracking.Mutex);
+
+  for (uint64_t Page = FirstPage, PageCount = 0; Page <= LastPage; Page += PageSize, ++PageCount) {
+    if (PageCount >= MaxPages) {
+      return false;
+    }
+
+    const auto Entry = VMATracking.FindVMAEntry(Page);
+    if (Entry == VMATracking.VMAs.end()) {
+      // No guest mapping covers this page: the store would not be a guest access.
+      return false;
+    }
+
+    // The entry that covers the start of the page must be writable, and must extend through the whole page.
+    if (!Entry->second.Prot.Writable || (Entry->first + Entry->second.Length) < (Page + PageSize)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 uint64_t SignalDelegator::SetupFrame_x64(FEXCore::Core::InternalThreadState* Thread, ArchHelpers::Context::ContextBackup* ContextBackup,
                                          FEXCore::Core::CpuStateFrame* Frame, int Signal, siginfo_t* HostSigInfo, void* ucontext,
                                          GuestSigAction* GuestAction, stack_t* GuestStack, uint64_t NewGuestSP, const uint32_t eflags,
                                          uint64_t GuestSigMask) {
+  // The stack pointer the frame is built under, before any of the adjustments below. Reported as si_addr if the frame
+  // cannot be written (Linux uses the interrupted SP for the forced SIGSEGV).
+  const uint64_t RequestedGuestSP = NewGuestSP;
 
   // Back up past the redzone, which is 128bytes
   // 32-bit doesn't have a redzone
@@ -422,6 +534,21 @@ uint64_t SignalDelegator::SetupFrame_x64(FEXCore::Core::InternalThreadState* Thr
   ContextBackup->UContextLocation = UContextLocation;
   ContextBackup->SigInfoLocation = SigInfoLocation;
 
+  // The frame lives in [UContextLocation, ...) and the highest byte written is in the fpstate / ucontext / the host
+  // stack word. Check the whole span before the first store touches it.
+  const uint64_t UContextEnd = UContextLocation + sizeof(FEXCore::x86_64::ucontext_t);
+  const uint64_t FPStateEnd =
+    FPStateLocation + (SupportsAVX ? sizeof(FEXCore::x86_64::xstate) : sizeof(FEXCore::x86_64::_libc_fpstate));
+  const uint64_t HostStackEnd = HostStackLocation + sizeof(uint64_t);
+  const uint64_t FrameEnd = std::max({UContextEnd, FPStateEnd, HostStackEnd});
+
+  if (!GuestFrameWritable(UContextLocation, FrameEnd)) {
+    // Linux: signal_64.c's setup_rt_frame faults copying the frame, takes the Efault path and calls
+    // force_sigsegv(SIGSEGV, current), which forces the disposition to SIG_DFL and kills the thread with SIGSEGV.
+    // Doing anything else here means writing into whatever host mapping happens to sit at that address.
+    ForceGuestSigSegv(RequestedGuestSP);
+  }
+
   FEXCore::x86_64::ucontext_t* guest_uctx = reinterpret_cast<FEXCore::x86_64::ucontext_t*>(UContextLocation);
   siginfo_t* guest_siginfo = reinterpret_cast<siginfo_t*>(SigInfoLocation);
   // Store where the host context lives in the guest stack.
@@ -435,7 +562,11 @@ uint64_t SignalDelegator::SetupFrame_x64(FEXCore::Core::InternalThreadState* Thr
   auto* xstate = reinterpret_cast<FEXCore::x86_64::xstate*>(FPStateLocation);
   SetXStateInfo(xstate, SupportsAVX);
 
-  guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_RIP] = ContextBackup->OriginalRIP;
+  // A seccomp trap is reported at the instruction after the syscall rather than at OriginalRIP (the `syscall` itself):
+  // the handler is entered past the syscall, and the difference is what makes rt_sigreturn resume there. See
+  // SeccompEmulator and HandleDispatcherGuestSignal. Zero for every other signal.
+  guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_RIP] =
+    ContextBackup->SeccompTrapRIP ? ContextBackup->SeccompTrapRIP : ContextBackup->OriginalRIP;
   guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_EFL] = eflags;
   // This stores the CS/GS/FS selectors. It ALSO stores the SS selector in the top 16 bits...For some reason.
   // Despite the naming, the endianness is swapped from what you'd expect.
@@ -515,8 +646,13 @@ uint64_t SignalDelegator::SetupFrame_x64(FEXCore::Core::InternalThreadState* Thr
   guest_uctx->uc_stack.ss_sp = GuestStack->ss_sp;
   guest_uctx->uc_stack.ss_size = GuestStack->ss_size;
 
-  // Save the signal mask in the frame so the handler can see it,
-  // and so sigreturn can restore it.
+  // Linux's setup_rt_frame stores sigmask_to_save() in frame->uc.uc_sigmask (signal_64.c:166,190), and whichever sigset_t
+  // the handler leaves there is what rt_sigreturn installs (signal_64.c:256 -> set_current_blocked). ContextBackup holds
+  // the guest-visible mask of the interrupted code, saved on handler entry before it was widened for the handler: this is
+  // exactly sigmask_to_save(). FEX previously left this field as whatever the zeroed stack happened to contain, so a
+  // handler (glibc, an unwinder, Wine) reading uc_sigmask saw an empty mask. The kernel only ever writes the low 64 bits;
+  // zero the rest so no uninitialised guest stack is exposed. GuestSigMask equals ContextBackup->GuestSignalMask here.
+  memset(guest_uctx->uc_sigmask.val, 0, sizeof(guest_uctx->uc_sigmask.val));
   guest_uctx->uc_sigmask.val[0] = GuestSigMask;
 
   // Apparently RAX is always set to zero in case of badly misbehaving C applications and variadics.
@@ -595,7 +731,8 @@ uint64_t SignalDelegator::SetupFrame_ia32(FEXCore::Core::InternalThreadState* Th
     guest_uctx->sc.err = ConvertSignalToError(ucontext, Signal, HostSigInfo);
   }
 
-  guest_uctx->sc.ip = ContextBackup->OriginalRIP;
+  // A seccomp trap reports the instruction after the syscall; see SetupFrame_x64.
+  guest_uctx->sc.ip = ContextBackup->SeccompTrapRIP ? ContextBackup->SeccompTrapRIP : ContextBackup->OriginalRIP;
   guest_uctx->sc.flags = eflags;
   guest_uctx->sc.sp_at_signal = 0;
 
@@ -738,7 +875,9 @@ uint64_t SignalDelegator::SetupRTFrame_ia32(FEXCore::Core::InternalThreadState* 
     guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_ERR] = ConvertSignalToError(ucontext, Signal, HostSigInfo);
   }
 
-  guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_EIP] = ContextBackup->OriginalRIP;
+  // A seccomp trap reports the instruction after the syscall; see SetupFrame_x64.
+  guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_EIP] =
+    ContextBackup->SeccompTrapRIP ? ContextBackup->SeccompTrapRIP : ContextBackup->OriginalRIP;
   guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_EFL] = eflags;
   guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_UESP] = Frame->State.gregs[FEXCore::X86State::REG_RSP];
   guest_uctx->uc.uc_mcontext.cr2 = 0;

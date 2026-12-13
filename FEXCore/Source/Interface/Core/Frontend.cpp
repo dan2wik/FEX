@@ -19,6 +19,7 @@ $end_info$
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/Allocator.h>
+#include <FEXCore/Utils/FaultSafeRead.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/Profiler.h>
 #include <FEXCore/Utils/Telemetry.h>
@@ -108,6 +109,12 @@ int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
     }
   }
 
+  // Invalidations that did not visit this thread (see InvalidateExecutableRangeCaches) bump an epoch instead.
+  if (const auto Epoch = CTX->ExecutableRangeEpoch.load(std::memory_order_acquire); Epoch != ExecutableRangeEpochSeen) {
+    ExecutableRangeEpochSeen = Epoch;
+    ResetExecutableRangeCache();
+  }
+
   uint64_t RemainingSize = Size;
   while (Address < ExecutableRangeBase || Address + RemainingSize > ExecutableRangeEnd) {
     auto RangeInfo = CTX->SyscallHandler->QueryGuestExecutableRange(Thread, Address);
@@ -132,8 +139,14 @@ int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
 }
 
 uint8_t Decoder::ReadByte() {
+  if (InstructionSize >= MAX_INST_SIZE) {
+    // The CPU raises #GP(0) instead of fetching a 16th byte.
+    HitInstructionLengthLimit = true;
+    return 0;
+  }
+
   std::optional<uint8_t> Byte = PeekByte(0);
-  if (!Byte || InstructionSize == MAX_INST_SIZE) {
+  if (!Byte) {
     HitNonExecutableRange = true;
     // Pretend we read 0, the main decode loop will see HitNonExecutableRange and rollback the instruction.
     return 0;
@@ -146,8 +159,11 @@ uint8_t Decoder::ReadByte() {
 
 std::optional<uint8_t> Decoder::PeekByte(uint8_t Offset) {
   uint64_t ByteAddress = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize + Offset);
-  if (CheckRangeExecutable(ByteAddress, 1) == 1) {
-    return InstStream.AdjustedInstStream[InstructionSize + Offset];
+  uint8_t Byte;
+  // The range check is no guarantee: another guest thread can revoke the page before the read (see FaultSafeRead).
+  if (CheckRangeExecutable(ByteAddress, 1) == 1 &&
+      FEXCore::Utils::FaultSafeRead::Copy(&Byte, &InstStream.AdjustedInstStream[InstructionSize + Offset], 1)) {
+    return Byte;
   } else {
     return std::nullopt;
   }
@@ -160,13 +176,29 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
   uint64_t Address = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize);
   LastFieldReadOffset = (uint8_t)InstructionSize;
   LastFieldReadSize = Size;
-  auto ReadableSize = CheckRangeExecutable(Address, Size);
-  if (ReadableSize == Size) {
-    std::memcpy(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size);
-  } else {
-    HitNonExecutableRange = true;
-    // See PeekByte, this specific case may cause some executable memory to read as 0 but it doesn't matter as the entire instruction will be rolled back anyway.
+  int32_t ReadableSize {};
+  if (InstructionSize + Size > MAX_INST_SIZE) [[unlikely]] {
+    // The field ends past the 15th byte: #GP(0), unless fetching the bytes up to the 15th faults first.
+    // Only those bytes count as read, so such a fetch fault still reports the first byte that could not be read.
+    const int32_t FetchableSize = InstructionSize < MAX_INST_SIZE ? MAX_INST_SIZE - InstructionSize : 0;
+    ReadableSize = FetchableSize ? CheckRangeExecutable(Address, FetchableSize) : 0;
+    if (ReadableSize != FetchableSize) {
+      HitNonExecutableRange = true;
+    }
+    HitInstructionLengthLimit = true;
     Res = 0;
+  } else {
+    ReadableSize = CheckRangeExecutable(Address, Size);
+    // The range check is no guarantee: another guest thread can revoke the page before the read (see FaultSafeRead).
+    // A read that faults counts as no byte of the field read.
+    if (ReadableSize == Size && !FEXCore::Utils::FaultSafeRead::Copy(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size)) {
+      ReadableSize = 0;
+    }
+    if (ReadableSize != Size) {
+      HitNonExecutableRange = true;
+      // See PeekByte, this specific case may cause some executable memory to read as 0 but it doesn't matter as the entire instruction will be rolled back anyway.
+      Res = 0;
+    }
   }
 
   // Skip the number of decoded bytes regardless to get instruction size.
@@ -881,7 +913,7 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstructionImpl(uint64_t PC) {
 
   for (;;) {
     if (InstructionSize >= MAX_INST_SIZE) {
-      return DecodedBlockStatus::INVALID_INST;
+      return DecodedBlockStatus::TOO_LONG_INST;
     }
     uint8_t Op = ReadByte();
     switch (Op) {
@@ -1108,11 +1140,12 @@ void Decoder::DecodeREXIfValid(int8_t ExpectedOffset) {
 Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
   // Will be set if DecodeInstructionImpl tries to read non-executable memory
   HitNonExecutableRange = false;
+  HitInstructionLengthLimit = false;
   HitBadRelocation = false;
   HitBreakpoint = ~0U;
   auto ErrorDuringDecoding = DecodeInstructionImpl(PC);
 
-  if (ErrorDuringDecoding != DecodedBlockStatus::SUCCESS || HitNonExecutableRange || HitBadRelocation) [[unlikely]] {
+  if (ErrorDuringDecoding != DecodedBlockStatus::SUCCESS || HitNonExecutableRange || HitInstructionLengthLimit || HitBadRelocation) [[unlikely]] {
     // Put an invalid instruction in the stream so the core can raise SIGILL if hit
     // Error while decoding instruction. We don't know the table or instruction size
     DecodeInst->TableInfo = nullptr;
@@ -1132,6 +1165,11 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
 
     if (HitBadRelocation) {
       return DecodedBlockStatus::BAD_RELOCATION;
+    }
+
+    // Likewise a decode error after reading zero for a byte past the 15th.
+    if (HitInstructionLengthLimit) {
+      return DecodedBlockStatus::TOO_LONG_INST;
     }
 
     return ErrorDuringDecoding;
@@ -1693,6 +1731,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
                             BlockIt->BlockStatus == DecodedBlockStatus::BREAKPOINT_3       ? "Breakpoint" :
                             BlockIt->BlockStatus == DecodedBlockStatus::INVALID_INST       ? "Invalid" :
                             BlockIt->BlockStatus == DecodedBlockStatus::NOEXEC_INST        ? "NoExec" :
+                            BlockIt->BlockStatus == DecodedBlockStatus::TOO_LONG_INST      ? "TooLong" :
                             BlockIt->BlockStatus == DecodedBlockStatus::BAD_RELOCATION     ? "BadRelocation" :
                             BlockIt->BlockStatus == DecodedBlockStatus::UNIMPLEMENTED_INST ? "Unimplemented" :
                                                                                              "PartialDecode",

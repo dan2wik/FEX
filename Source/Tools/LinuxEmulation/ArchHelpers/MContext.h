@@ -20,6 +20,7 @@ namespace FEX::ArchHelpers::Context {
 
 enum ContextFlags : uint32_t {
   CONTEXT_FLAG_INJIT = (1U << 0),
+  CONTEXT_FLAG_SYSCALLINFO_CLEARED = (1U << 1), ///< the guest handler was entered from the C++ half of a syscall: ClearedSyscallInfo is its InSyscallInfo
 };
 
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
@@ -40,7 +41,11 @@ struct X86ContextBackup {
   FEXCore::x86_64::_libc_fpstate FPRState;
   uint64_t sa_mask;
   uint16_t InSyscallInfo;
+  uint16_t ClearedSyscallInfo;
   bool FaultToTopAndGeneratedException;
+  uint64_t GuestSignalMask; ///< guest-visible signal mask at the time the guest handler was entered (restored at rt_sigreturn)
+  uint64_t SeccompTrapRIP; ///< non-zero when this frame is a SECCOMP_RET_TRAP SIGSYS: the RIP to enter the handler at (past the syscall)
+  uint64_t SavedJITStackSP; ///< host stack level the interrupted guest code ran at (0: the dispatcher's), restored at rt_sigreturn
 
   // Guest state
   int Signal;
@@ -67,7 +72,11 @@ struct ArmContextBackup {
   __uint128_t FPRs[32];
   uint64_t sa_mask;
   uint16_t InSyscallInfo;
+  uint16_t ClearedSyscallInfo;
   bool FaultToTopAndGeneratedException;
+  uint64_t GuestSignalMask; ///< guest-visible signal mask at the time the guest handler was entered (restored at rt_sigreturn)
+  uint64_t SeccompTrapRIP; ///< non-zero when this frame is a SECCOMP_RET_TRAP SIGSYS: the RIP to enter the handler at (past the syscall)
+  uint64_t SavedJITStackSP; ///< host stack level the interrupted guest code ran at (0: the dispatcher's), restored at rt_sigreturn
 
   // Guest state
   int Signal;

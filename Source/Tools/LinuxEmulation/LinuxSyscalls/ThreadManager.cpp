@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "LinuxSyscalls/ThreadManager.h"
+#include "LinuxSyscalls/SamplingProfiler.h"
 
 #include "LinuxSyscalls/Syscalls.h"
 #include "LinuxSyscalls/SignalDelegator.h"
@@ -158,6 +159,19 @@ void ThreadManager::StatAlloc::UnlockAfterFork(FEXCore::Core::InternalThreadStat
   ThreadObject->Thread->ThreadStats = AllocateSlot(ThreadObject->ThreadInfo.TID);
 }
 
+// The ThreadStateObject of the calling thread. Set in SyscallHandler::RegisterTLSState, cleared on thread exit.
+// A frontend must register a thread through SyscallHandler::RegisterTLSState, not the signal delegator or
+// thunk handler directly, or this stays unset for that thread.
+static thread_local FEX::HLE::ThreadStateObject* CurrentThreadObject {};
+
+FEX::HLE::ThreadStateObject* ThreadManager::GetCurrentThreadObject() {
+  return CurrentThreadObject;
+}
+
+void ThreadManager::SetCurrentThreadObject(FEX::HLE::ThreadStateObject* Thread) {
+  CurrentThreadObject = Thread;
+}
+
 uint64_t ThreadManager::SetSignalMask(uint64_t Mask) {
   ::syscall(SYSCALL_DEF(rt_sigprocmask), SIG_SETMASK, &Mask, &Mask, 8);
   return Mask;
@@ -197,6 +211,18 @@ ThreadManager::CreateThread(const FEXCore::Core::CPUState* NewThreadState, uint6
   Frame->State.callret_sp = ThreadStateObject->GetCallRetStackInfo().DefaultLocation;
 
   ThreadStateObject->Thread->FrontendPtr = ThreadStateObject;
+
+  {
+    // The sampling profiler (FEX_PROFILESAMPLEHZ) only starts in the process that reaches FEX_PROFILESAMPLEMINTHREADS (100)
+    // guest threads, i.e. the application itself: a Steam/Wine session runs hundreds of FEX processes and perturbing all of them is useless.
+    static std::atomic<uint32_t> ThreadCount {0};
+    FEX_CONFIG_OPT(ProfileSampleHz, PROFILESAMPLEHZ);
+    FEX_CONFIG_OPT(ProfileSampleAllThreads, PROFILESAMPLEALLTHREADS);
+    FEX_CONFIG_OPT(ProfileSampleMinThreads, PROFILESAMPLEMINTHREADS);
+    if (ProfileSampleHz() && ThreadCount.fetch_add(1) + 1 == std::max<uint32_t>(ProfileSampleMinThreads(), 1)) {
+      StartSamplingProfiler(SignalDelegation, ProfileSampleHz(), ProfileSampleAllThreads(), ProfileSampleMinThreads() == 0);
+    }
+  }
   if (ProfileStats()) {
     ThreadStateObject->Thread->ThreadStats = Stat.AllocateSlot(ThreadStateObject->ThreadInfo.TID);
   }
@@ -222,8 +248,9 @@ ThreadManager::CreateThread(const FEXCore::Core::CPUState* NewThreadState, uint6
     }
   } else {
     // Without any thread data to inherit, setup the default gdt.
-    // Default code segment indexes match the numbers that the Linux kernel uses.
-    Frame->State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
+    // The selectors match what the Linux kernel reports: __USER_CS = 0x33 and __USER_DS = 0x2b, both with RPL 3.
+    Frame->State.cs_idx =
+      Is64BitMode() ? FEXCore::Core::CPUState::DEFAULT_USER_CS_SEL : FEXCore::Core::CPUState::DEFAULT_USER32_CS_SEL;
     auto GDT = FEXCore::Core::CPUState::GetSegmentFromIndex(Frame->State, Frame->State.cs_idx);
     FEXCore::Core::CPUState::SetGDTBase(GDT, 0);
     FEXCore::Core::CPUState::SetGDTLimit(GDT, 0xF'FFFFU);
@@ -237,6 +264,18 @@ ThreadManager::CreateThread(const FEXCore::Core::CPUState* NewThreadState, uint6
       GDT->L = 0; // L = Long Mode = 32-bit
       GDT->D = 1; // D = Default Operand Size = 32-bit
     }
+
+    // The stack segment. A 64-bit process has SS = __USER_DS; Linux also permits a 32-bit SS in a 64-bit process, but
+    // that is part of the interrupted context and restored by rt_sigreturn, not the reset-to-default value used here.
+    Frame->State.ss_idx = FEXCore::Core::CPUState::DEFAULT_USER_DS_SEL;
+    auto SSGDT = FEXCore::Core::CPUState::GetSegmentFromIndex(Frame->State, Frame->State.ss_idx);
+    FEXCore::Core::CPUState::SetGDTBase(SSGDT, 0);
+    FEXCore::Core::CPUState::SetGDTLimit(SSGDT, 0xF'FFFFU);
+    // SS is a data segment: L is reserved (0) and D is the default operand size; neither is consulted for 64-bit
+    // stack accesses, which are always 64-bit.
+    SSGDT->L = 0;
+    SSGDT->D = 1;
+    Frame->State.ss_cached = FEXCore::Core::CPUState::CalculateGDTBase(*SSGDT);
   }
 
   if (InheritThread) {

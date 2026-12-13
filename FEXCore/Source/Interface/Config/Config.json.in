@@ -604,6 +604,62 @@
           "\tfull: Validate code before every run (slow)"
         ]
       },
+      "ProfileSampleHz": {
+        "Type": "uint32",
+        "Default": "0",
+        "AffectsCodeGen": "false",
+        "Desc": [
+          "Samples the host PC of the main guest thread this many times per second into /dev/shm/fex-<pid>-samples (in-process; no ptrace).",
+          "Use with LibraryJITNaming to attribute samples to guest libraries. 0 disables."
+        ]
+      },
+      "ProfileSampleMinThreads": {
+        "Type": "uint32",
+        "Default": "100",
+        "AffectsCodeGen": "false",
+        "Desc": [
+          "ProfileSampleHz starts the sampler in the process that reaches this many guest threads (default 100: the application,",
+          "not the hundreds of helper processes of a Steam/Wine session). 1 samples every process from its first thread.",
+          "0: no sampler thread; each SIGPROF sent from outside stores a snapshot record of the receiving thread (ring in fex-<pid>-snap)."
+        ]
+      },
+      "ProfileSampleAllThreads": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "false",
+        "Desc": [
+          "ProfileSampleHz samples every guest thread instead of only the main one."
+        ]
+      },
+      "SignalTrace": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "false",
+        "Desc": [
+          "Records guest signal handling events (host signal arrival, masking decisions, delivery, rt_sigreturn, sigprocmask, kill/tgkill)",
+          "into a ring buffer in /dev/shm/fex-<pid>-sigtrace. For diagnosing lost signals; decode with tools/harness/sigtrace.py."
+        ]
+      },
+      "SignalMaskFix": {
+        "Type": "bool",
+        "Default": "true",
+        "AffectsCodeGen": "false",
+        "Desc": [
+          "Run guest signal handlers with the signal mask Linux gives them (the interrupted mask plus sa_mask and the signal)",
+          "and restore the interrupted mask at rt_sigreturn. With false FEX blocks only sa_mask and the signal during the handler and keeps",
+          "a stale view of the mask afterwards, so a signal handler that restores its saved mask can unblock the signal it is running for."
+        ]
+      },
+      "SMCHotPageFaults": {
+        "Type": "uint32",
+        "Default": "32",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "Number of self-modifying-code write faults a guest page may take before FEX stops write-protecting it.",
+          "Instead the JIT verifies the code of every instruction it translates from such a page (like SMCChecks=full, but only for that page).",
+          "Only used with SMCChecks=mtrack. 0 disables the demotion (pages stay write-protected and keep faulting)."
+        ]
+      },
       "TSOEnabled": {
         "Type": "bool",
         "Default": "true",

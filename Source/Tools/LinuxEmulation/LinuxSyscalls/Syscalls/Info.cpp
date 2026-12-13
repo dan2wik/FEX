@@ -6,6 +6,7 @@ $end_info$
 */
 
 #include "LinuxSyscalls/Syscalls.h"
+#include "LinuxSyscalls/PtraceEmu.h"
 #include "LinuxSyscalls/x64/Syscalls.h"
 #include "LinuxSyscalls/x32/Syscalls.h"
 
@@ -34,9 +35,12 @@ using cap_user_header_t = void*;
 using cap_user_data_t = void*;
 
 void RegisterInfo(FEX::HLE::SyscallHandler* Handler) {
-  REGISTER_SYSCALL_IMPL(uname, [](FEXCore::Core::CpuStateFrame* Frame, struct utsname* buf) -> uint64_t {
+  REGISTER_SYSCALL_IMPL(uname, [](FEXCore::Core::CpuStateFrame* Frame, struct utsname* ubuf) -> uint64_t {
     auto Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
 
+    // Built here and copied out at once, so a bad buffer gives -EFAULT like Linux.
+    struct utsname Out {};
+    auto buf = &Out;
     struct utsname Local {};
     if (::uname(&Local) == 0) {
       memcpy(buf->nodename, Local.nodename, sizeof(Local.nodename));
@@ -65,6 +69,9 @@ void RegisterInfo(FEX::HLE::SyscallHandler* Handler) {
     } else {
       // Tell the guest that we are a 64bit kernel
       strcpy(buf->machine, "x86_64");
+    }
+    if (FaultSafeUserMemAccess::CopyToUser(ubuf, &Out, sizeof(Out))) {
+      return -EFAULT;
     }
     return 0;
   });
@@ -97,13 +104,15 @@ void RegisterInfo(FEX::HLE::SyscallHandler* Handler) {
     ptrace, [](FEXCore::Core::CpuStateFrame* Frame, int /*enum __ptrace_request*/ request, pid_t pid, void* addr, void* data) -> uint64_t {
       uint64_t Result {};
 
+      // Requests whose x86-64 view FEX has to emulate for a tracee that also runs under FEX (PtraceEmu.h).
+      if (PtraceEmu::HandleRequest(request, pid, addr, data, &Result)) {
+        return Result;
+      }
+
       switch (request) {
       case PTRACE_PEEKTEXT:
       case PTRACE_PEEKDATA:
-      case PTRACE_POKETEXT:
-      case PTRACE_POKEDATA:
       case PTRACE_ATTACH:
-      case PTRACE_DETACH:
         // Passthrough these requests. Allows Wine to run the Ubisoft launcher.
         Result = ::syscall(SYSCALL_DEF(ptrace), request, pid, addr, data);
         SYSCALL_ERRNO();

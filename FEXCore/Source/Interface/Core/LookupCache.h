@@ -125,7 +125,8 @@ struct GuestToHostMap {
     return BlockList.erase(Address) != 0;
   }
 
-  void InvalidateRange(uint64_t Start, uint64_t Length) {
+  /// Returns true if there was translated code in the range.
+  bool InvalidateRange(uint64_t Start, uint64_t Length) {
     auto lk = AcquireWriteLock();
 
     auto lower = CodePages.lower_bound(Start >> 12);
@@ -136,12 +137,19 @@ struct GuestToHostMap {
         Erase(Entry, lk);
       }
     }
+    const bool Found = lower != upper;
     CodePages.erase(lower, upper);
+    return Found;
   }
 
   void AddBlockLink(uint64_t GuestDestination, FEXCore::Context::ExitFunctionLinkData* HostLink,
                     const FEXCore::Context::BlockDelinkerFunc& delinker, const LookupCacheWriteLockToken&) {
     BlockLinks->insert({{GuestDestination, HostLink}, delinker});
+  }
+
+  bool HasBlockExecutableRange(uint64_t Page, const LookupCacheReadLockToken&) const {
+    auto it = CodePages.find(Page >> 12);
+    return it != CodePages.end() && !it->second.empty();
   }
 
   bool AddBlockExecutableRange(const std::ranges::input_range auto& Addresses, uint64_t Start, uint64_t Length, const LookupCacheWriteLockToken&) {
@@ -281,6 +289,13 @@ public:
   }
 
   GuestToHostMap* Shared = nullptr;
+
+  // Returns true if the page already holds translated code. SMC tracking write-protects a page before its first block
+  // is published with AddBlockExecutableRange, so a page that holds code is protected (or verified) already.
+  bool HasBlockExecutableRange(uint64_t Page) {
+    auto lk = Shared->AcquireReadLock();
+    return Shared->HasBlockExecutableRange(Page, lk);
+  }
 
   // Appends a list of Block {Address} to CodePages [Start, Start + Length)
   // Returns true if new pages are marked as containing code

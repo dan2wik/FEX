@@ -8,6 +8,8 @@ $end_info$
 
 #include "LinuxSyscalls/SignalDelegator.h"
 #include "LinuxSyscalls/Syscalls.h"
+#include "LinuxSyscalls/PtraceEmu.h"
+#include "LinuxSyscalls/SignalTrace.h"
 
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/CoreState.h>
@@ -190,6 +192,10 @@ ArchHelpers::Context::ContextBackup* SignalDelegator::StoreThreadState(FEXCore::
   Context->UContextLocation = 0;
   Context->SigInfoLocation = 0;
   Context->InSyscallInfo = 0;
+  Context->ClearedSyscallInfo = 0;
+  Context->GuestSignalMask = 0;
+  Context->SeccompTrapRIP = 0;
+  Context->SavedJITStackSP = 0;
 
   // Store fault to top status and then reset it
   Context->FaultToTopAndGeneratedException = Thread->CurrentFrame->SynchronousFaultData.FaultToTopAndGeneratedException;
@@ -276,8 +282,50 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
   uintptr_t NewSP = OldSP;
   auto Context = reinterpret_cast<ArchHelpers::Context::ContextBackup*>(NewSP);
 
+  if (Type != RestoreType::TYPE_PAUSE) {
+    // A trap frame that returns is no longer outstanding, nor is any newer one (those were abandoned).
+    auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
+    for (size_t i = ThreadObject->TrapSignalFrameCount; i > 0; --i) {
+      if (ThreadObject->TrapSignalFrames[i - 1].ContextBackup == NewSP) {
+        ThreadObject->TrapSignalFrameCount = i - 1;
+        break;
+      }
+    }
+  }
+
   // Restore host state
   ArchHelpers::Context::RestoreContext(ucontext, Context);
+  // Put back the InSyscallInfo of the interrupted code. The current value belongs to the rt_sigreturn syscall op, whose
+  // epilogue that clears it never runs: execution resumes at the interrupted host PC instead. Left in place, the next
+  // signal in JIT code would skip spilling the live static registers (RSP included) and build its frame from stale state.
+  // A guest that changed the RIP goes back to the dispatcher instead; RestoreFrame_* then overrides this.
+  Thread->CurrentFrame->InSyscallInfo = (Context->Flags & ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_SYSCALLINFO_CLEARED) ?
+                                          Context->ClearedSyscallInfo :
+                                          Context->InSyscallInfo;
+
+  {
+    auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
+    SigTrace::Log(ThreadObject->ThreadInfo.TID, SigTrace::SigReturn, 0, Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RSP],
+                  Context->GuestSignalMask);
+    if (Type != RestoreType::TYPE_PAUSE && SignalMaskFix()) {
+      // The guest handler is done: the guest-visible mask goes back to what the handler left in the frame's uc_sigmask,
+      // which is what Linux installs (signal_64.c rt_sigreturn reads frame->uc.uc_sigmask and calls set_current_blocked
+      // before restoring the context). For an untouched frame that is the interrupted mask sigmask_to_save() wrote on
+      // delivery, i.e. Context->GuestSignalMask; a handler that saved or rewrote uc_sigmask gets its value honoured.
+      // The ia32 frames use a different layout, so only the 64-bit path takes the field; anything that became unmasked
+      // and was only recorded as pending is raised again either way.
+      uint64_t NewGuestMask = Context->GuestSignalMask;
+      if (Is64BitMode && Context->UContextLocation) {
+        auto* GuestUContext = reinterpret_cast<FEXCore::x86_64::ucontext_t*>(Context->UContextLocation);
+        // set_current_blocked() drops SIGKILL and SIGSTOP from whatever the frame holds: they can never be blocked.
+        NewGuestMask = GuestUContext->uc_sigmask.val[0] & ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
+      }
+      ThreadObject->SignalInfo.CurrentSignalMask.Val = NewGuestMask;
+      CheckForPendingSignals(ThreadObject);
+    }
+  }
+
+  FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread)->JITStackSP = Context->SavedJITStackSP;
 
   // Reset the guest state
   memcpy(&Thread->CurrentFrame->State, &Context->GuestState, sizeof(FEXCore::Core::CPUState));
@@ -302,27 +350,76 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
       }
     }
 
-    // Replace our view of the guest's signal mask with the mask from the signal frame.
-    // SIGKILL and SIGSTOP are removed first, to match kernel semantics.
-    auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
-    auto& GuestSigMask = ThreadObject->SignalInfo.CurrentSignalMask.Val;
-    const uint64_t SigKillMask = 1ULL << (SIGKILL - 1);
-    const uint64_t SigStopMask = 1ULL << (SIGSTOP - 1);
-    GuestSigMask = FrameSigMask & ~(SigKillMask | SigStopMask);
+    // With SignalMaskFix the mask was already restored from the frame above, so only the mainline model does it here.
+    if (!SignalMaskFix()) {
+      // Replace our view of the guest's signal mask with the mask from the signal frame.
+      // SIGKILL and SIGSTOP are removed first, to match kernel semantics.
+      auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
+      auto& GuestSigMask = ThreadObject->SignalInfo.CurrentSignalMask.Val;
+      const uint64_t SigKillMask = 1ULL << (SIGKILL - 1);
+      const uint64_t SigStopMask = 1ULL << (SIGSTOP - 1);
+      GuestSigMask = FrameSigMask & ~(SigKillMask | SigStopMask);
 
-    // Requeue signals that landed while the signal handler was running,
-    // and have been unblocked by the new signal mask.
-    const uint64_t Unblocked = ThreadObject->SignalInfo.PendingSignals & ~GuestSigMask;
-    if (Unblocked != 0) {
-      ::syscall(SYS_rt_sigprocmask, SIG_BLOCK, &Unblocked, nullptr, sizeof(Unblocked));
-      CheckForPendingSignals(ThreadObject);
+      // Requeue signals that landed while the signal handler was running,
+      // and have been unblocked by the new signal mask.
+      const uint64_t Unblocked = ThreadObject->SignalInfo.PendingSignals & ~GuestSigMask;
+      if (Unblocked != 0) {
+        ::syscall(SYS_rt_sigprocmask, SIG_BLOCK, &Unblocked, nullptr, sizeof(Unblocked));
+        CheckForPendingSignals(ThreadObject);
+      }
     }
   }
 }
 
 bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadState* Thread, int Signal, void* info, void* ucontext,
                                                   GuestSigAction* GuestAction, stack_t* GuestStack) {
+  auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
+
+  // The synchronous SIGSYS of a trapped syscall is raised from the C++ half of the syscall handler. Those frames are never
+  // resumed: rt_sigreturn of a trap frame always goes back to the dispatcher at the stack level the guest code ran at
+  // (RestoreFrame_*). So the frame is built at that level rather than below them, and when the guest has left the handler of
+  // an earlier trap without rt_sigreturn (its stack pointer is back above that handler's frame and at or above where that
+  // trap was taken, e.g. a handler that switches context like NtContinue), that frame's host stack is reused too. Without
+  // this every such trap leaks a few KiB of host stack, until the thread runs out of memory.
+  const int SigSysCode = Signal == SIGSYS ? static_cast<siginfo_t*>(info)->si_code : 0;
+  const bool IsTrapSignal = (SigSysCode == 1 /* SYS_SECCOMP */ || SigSysCode == 2 /* SYS_USER_DISPATCH */) && ThreadObject->SeccompTrapRIP &&
+                            !CTX->IsAddressInCodeBuffer(Thread, ArchHelpers::Context::GetPc(ucontext));
+  if (IsTrapSignal) {
+    const uint64_t GuestRSP = Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RSP];
+    while (ThreadObject->TrapSignalFrameCount) {
+      const auto& Abandoned = ThreadObject->TrapSignalFrames[ThreadObject->TrapSignalFrameCount - 1];
+      if (GuestRSP <= Abandoned.GuestFrame || GuestRSP < Abandoned.GuestRSP) {
+        break;
+      }
+      ThreadObject->JITStackSP = Abandoned.JITStackSP;
+      --ThreadObject->TrapSignalFrameCount;
+      --Thread->CurrentFrame->SignalHandlerRefCounter;
+    }
+    const uint64_t Level = ThreadObject->JITStackSP ? ThreadObject->JITStackSP : Thread->CurrentFrame->ReturningStackLocation;
+    if (Level > ArchHelpers::Context::GetSp(ucontext)) {
+      ArchHelpers::Context::SetSp(ucontext, Level);
+    }
+  }
+
   auto ContextBackup = StoreThreadState(Thread, Signal, ucontext);
+  // Remember the guest-visible mask of the interrupted code: rt_sigreturn puts it back (SignalMaskFix).
+  ContextBackup->GuestSignalMask = ThreadObject->SignalInfo.CurrentSignalMask.Val;
+
+  // A SECCOMP_RET_TRAP SIGSYS reports the instruction *after* the trapped syscall, so present the handler with that
+  // address in its ucontext (Linux does the same). The frame's RIP, and therefore OriginalRIP, is still the `syscall`
+  // itself. rt_sigreturn of a frame with SeccompTrapRIP set always takes the path that restores the handler's registers
+  // and resumes at the ucontext RIP (RestoreFrame_*), never the one that resets to the interrupted state, which would
+  // re-enter the abandoned syscall handler: also when the handler moves rip back onto the `syscall` to retry it (Wine's
+  // native-syscall path for EAC). See SeccompEmulator for the kernel semantics.
+  // Only the trap's own SIGSYS (seccomp or Syscall User Dispatch) takes it: an asynchronous signal that arrives
+  // between the filter deciding to trap and the SIGSYS being delivered must see the interrupted state (RIP at the
+  // `syscall`), otherwise its handler returns past the syscall and the trap is skipped without its SIGSYS ever
+  // reaching the guest.
+  if (SigSysCode == 1 /* SYS_SECCOMP */ || SigSysCode == 2 /* SYS_USER_DISPATCH */) {
+    ContextBackup->SeccompTrapRIP = ThreadObject->SeccompTrapRIP;
+    ThreadObject->SeccompTrapRIP = 0;
+  }
+  ContextBackup->SavedJITStackSP = ThreadObject->JITStackSP;
 
   auto Frame = Thread->CurrentFrame;
 
@@ -360,6 +457,20 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
     ContextBackup->InSyscallInfo = Thread->CurrentFrame->InSyscallInfo;
     Thread->CurrentFrame->InSyscallInfo = 0;
   } else {
+    // The guest handler runs below the interrupted C++ frames; that is the stack level the guest runs at until it returns.
+    ThreadObject->JITStackSP = ArchHelpers::Context::GetSp(ucontext);
+
+    // Interrupted outside of JIT code, typically in the C++ half of a syscall handler, where InSyscallInfo still says that all
+    // registers are spilled. The guest handler is going to run JIT code with live registers, so it must not inherit that: an SMC
+    // fault or a nested signal before the handler's own first syscall would skip spilling every register (the spill mask is
+    // InSyscallInfo & 0xFFFF) and the redispatch would reload stale values from the frame. rt_sigreturn puts it back, because the
+    // interrupted syscall handler continues and a signal can still arrive while the syscall op refills the registers.
+    if (Thread->CurrentFrame->InSyscallInfo != 0) {
+      ContextBackup->ClearedSyscallInfo = Thread->CurrentFrame->InSyscallInfo;
+      ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_SYSCALLINFO_CLEARED;
+      Thread->CurrentFrame->InSyscallInfo = 0;
+    }
+
     if (!IsAddressInDispatcher(OldPC)) {
       // This is likely to cause issues but in some cases it isn't fatal
       // This can also happen if we have put a signal on hold, then we just reenabled the signal
@@ -404,6 +515,14 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   if (Is64BitMode) {
     NewGuestSP =
       SetupFrame_x64(Thread, ContextBackup, Frame, Signal, HostSigInfo, ucontext, GuestAction, GuestStack, NewGuestSP, eflags, GuestSigMask);
+    if (IsTrapSignal && ThreadObject->TrapSignalFrameCount < ThreadObject->MaxTrapSignalFrames) {
+      ThreadObject->TrapSignalFrames[ThreadObject->TrapSignalFrameCount++] = {
+        .GuestFrame = NewGuestSP,
+        .GuestRSP = OldGuestSP,
+        .JITStackSP = ContextBackup->SavedJITStackSP,
+        .ContextBackup = reinterpret_cast<uint64_t>(ContextBackup),
+      };
+    }
   } else {
     const bool SigInfoFrame = (GuestAction->sa_flags & SA_SIGINFO) == SA_SIGINFO;
     if (SigInfoFrame) {
@@ -418,16 +537,19 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   // While a signal handler executes, the kernel blocks reentrant signals
   // of the same type (modulo SA_NODEFER), as well as any signals specified in the sa_mask,
   // so we need to match those semantics here by updating our view of the guest's signal mask.
-  const uint64_t SigKillMask = 1ULL << (SIGKILL - 1);
-  const uint64_t SigStopMask = 1ULL << (SIGSTOP - 1);
-  GuestSigMask |= GuestAction->sa_mask.Val & ~(SigKillMask | SigStopMask);
+  // With SignalMaskFix the caller widens the mask after this returns, so only the mainline model does it here.
+  if (!SignalMaskFix()) {
+    const uint64_t SigKillMask = 1ULL << (SIGKILL - 1);
+    const uint64_t SigStopMask = 1ULL << (SIGSTOP - 1);
+    GuestSigMask |= GuestAction->sa_mask.Val & ~(SigKillMask | SigStopMask);
 
-  if (!(GuestAction->sa_flags & SA_NODEFER)) {
-    GuestSigMask |= 1ULL << (Signal - 1);
+    if (!(GuestAction->sa_flags & SA_NODEFER)) {
+      GuestSigMask |= 1ULL << (Signal - 1);
+    }
+
+    // Update the guest's signal mask to match what the kernel would have done
+    ThreadObject->SignalInfo.CurrentSignalMask.Val = GuestSigMask;
   }
-
-  // Update the guest's signal mask to match what the kernel would have done
-  ThreadObject->SignalInfo.CurrentSignalMask.Val = GuestSigMask;
 
   Frame->State.rip = reinterpret_cast<uint64_t>(GuestAction->sigaction_handler.sigaction);
   Frame->State.gregs[FEXCore::X86State::REG_RSP] = NewGuestSP;
@@ -441,8 +563,8 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
   // This way signal handlers always go back to their original operating mode.
   // Doesn't matter for 32-bit processes as they can only be 32-bit, but does
   // matter for 64-bit processes as they could have potentially installed a 32-bit code segment.
-  Frame->State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
-  Frame->State.ss_idx = 0;
+  Frame->State.cs_idx = Is64BitMode ? FEXCore::Core::CPUState::DEFAULT_USER_CS_SEL : FEXCore::Core::CPUState::DEFAULT_USER32_CS_SEL;
+  Frame->State.ss_idx = FEXCore::Core::CPUState::DEFAULT_USER_DS_SEL;
   Frame->State.cs_cached = Frame->State.CalculateGDTBase(*Frame->State.GetSegmentFromIndex(Frame->State, Frame->State.cs_idx));
   Frame->State.ss_cached = Frame->State.CalculateGDTBase(*Frame->State.GetSegmentFromIndex(Frame->State, Frame->State.ss_idx));
 
@@ -646,7 +768,8 @@ bool SignalDelegator::HandleFrontendSIGSEGV(FEXCore::Core::InternalThreadState* 
   auto SigInfo = *static_cast<siginfo_t*>(Info);
 
   if (FaultSafeUserMemAccess::TryHandleSafeFault(Signal, SigInfo, UContext)) {
-    ERROR_AND_DIE_FMT("Received invalid data to syscall. Crashing now!");
+    // A syscall handler touched a bad application pointer through a fault-safe accessor: it returns EFAULT.
+    return true;
   }
 
 #ifdef ARCHITECTURE_arm64
@@ -670,10 +793,23 @@ bool SignalDelegator::HandleFrontendSIGSEGV(FEXCore::Core::InternalThreadState* 
 
 void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObject, int Signal, void* Info, void* UContext) {
   auto Thread = ThreadObject->Thread;
+
+  if (PtraceEmu::TryGuestSignalStop(Thread->CurrentFrame, Signal)) {
+    // A ptrace tracer was shown this guest int3/fault as a signal-delivery stop and suppressed it: resume the guest
+    // at the (possibly rewritten) register state instead of delivering the signal.
+    Thread->CurrentFrame->SynchronousFaultData.FaultToTopAndGeneratedException = false;
+    ArchHelpers::Context::SetPc(UContext, Config.AbsoluteLoopTopAddressFillSRA);
+    ArchHelpers::Context::SetFillSRASingleInst(UContext, false);
+    ArchHelpers::Context::SetState(UContext, reinterpret_cast<uint64_t>(Thread->CurrentFrame));
+    return;
+  }
+
   ucontext_t* _context = (ucontext_t*)UContext;
   auto SigInfo = *static_cast<siginfo_t*>(Info);
 
   auto MustDeferSignal = (Thread->CurrentFrame->State.DeferredSignalRefCount.Load() != 0);
+  SigTrace::Log(ThreadObject->ThreadInfo.TID, SigTrace::HostArrive, Signal, ThreadObject->SignalInfo.CurrentSignalMask.Val,
+                (static_cast<uint64_t>(MustDeferSignal) << 32) | static_cast<uint32_t>(SigInfo.si_code));
   if (Signal == SIGSEGV && SigInfo.si_code == SEGV_ACCERR && SigInfo.si_addr == reinterpret_cast<void*>(&Thread->InterruptFaultPage)) {
     if (!MustDeferSignal) {
       // We just reached the end of the outermost signal-deferring section and faulted to check for pending signals.
@@ -737,6 +873,8 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
     // This allows us to maintain the expected signal mask through the guest signal handling and then all the way back again
     sigmask_val[0] = GetNewSigMask(Signal);
 
+    SigTrace::Log(ThreadObject->ThreadInfo.TID, SigTrace::Deferred, Signal, 0, 0);
+
     // Now update the faulting page permissions so it will fault on write.
     mprotect(reinterpret_cast<void*>(&Thread->InterruptFaultPage), sizeof(Thread->InterruptFaultPage), PROT_NONE);
 
@@ -749,6 +887,7 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
     // This signal is masked, must defer until the guest updates the signal mask.
     // Add it to the pending signal list
     ThreadObject->SignalInfo.PendingSignals |= 1ULL << (Signal - 1);
+    SigTrace::Log(ThreadObject->ThreadInfo.TID, SigTrace::Masked, Signal, ThreadObject->SignalInfo.CurrentSignalMask.Val, ThreadObject->SignalInfo.PendingSignals);
     return;
   }
 
@@ -770,6 +909,23 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
     if (Handler.GuestHandler &&
         Handler.GuestHandler(Thread, Signal, &SigInfo, UContext, &Handler.GuestAction, &ThreadObject->SignalInfo.GuestAltStack)) {
       uint64_t NewMask = GetNewSigMask(Signal);
+      if (SignalMaskFix()) {
+        // Linux blocks (interrupted mask | sa_mask | the signal itself unless SA_NODEFER) while the handler runs, and the guest sees
+        // exactly that when it reads or restores the mask; rt_sigreturn puts the interrupted mask back (RestoreThreadState).
+        uint64_t GuestNew = ThreadObject->SignalInfo.CurrentSignalMask.Val | Handler.GuestAction.sa_mask.Val;
+        if (!(Handler.GuestAction.sa_flags & SA_NODEFER)) {
+          GuestNew |= 1ULL << (Signal - 1);
+        }
+        GuestNew &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
+        ThreadObject->SignalInfo.CurrentSignalMask.Val = GuestNew;
+        NewMask = GuestNew;
+        for (size_t i = 0; i < MAX_SIGNALS; ++i) {
+          if (HostHandlers[i + 1].Required.load(std::memory_order_relaxed)) {
+            NewMask &= ~(1ULL << i); // never mask our required signals at the host level
+          }
+        }
+      }
+      SigTrace::Log(ThreadObject->ThreadInfo.TID, SigTrace::Delivered, Signal, reinterpret_cast<uint64_t>(Handler.GuestAction.sigaction_handler.sigaction), NewMask);
 
       // Update our host signal mask so we don't hit race conditions with signals
       // This allows us to maintain the expected signal mask through the guest signal handling and then all the way back again
@@ -917,6 +1073,39 @@ void SignalDelegator::UninstallHostHandler(int Signal) {
   ::syscall(SYS_rt_sigaction, Signal, &SignalHandler.OldAction, nullptr, 8);
 }
 
+void SignalDelegator::ForceGuestSigSegv(uint64_t BadSP) {
+  // Log once, with the address that could not be used. This is the signal-frame equivalent of the "signals in
+  // dispatcher" log: an unusual condition worth one line, not a message per delivery.
+  static std::atomic<bool> Logged {false};
+  if (!Logged.exchange(true, std::memory_order_relaxed)) {
+    LogMan::Msg::EFmt("Cannot write the guest signal frame at stack pointer 0x{:x}; forcing SIGSEGV "
+                      "(Linux force_sigsegv). The guest stack pointer is not a live, writable mapping.",
+                      BadSP);
+  }
+
+  // The guest handler must not run, and the disposition must not be re-read as the guest's action: otherwise the
+  // re-raised SIGSEGV would re-enter SetupFrame_x64 with the same bad SP. force_sigsegv resets to SIG_DFL first.
+  SignalHandler& Handler = HostHandlers[SIGSEGV];
+  Handler.GuestAction.sigaction_handler.handler = SIG_DFL;
+  Handler.OldAction.handler = SIG_DFL;
+  ::signal(SIGSEGV, SIG_DFL);
+
+  CTX->FlushAndCloseCodeMap();
+  FEX::HLE::_SyscallHandler->TM.CleanupForExit();
+
+  // Now die from SIGSEGV itself, so the parent sees a signal death (WTERMSIG == SIGSEGV), exactly as Linux reports
+  // force_sigsegv. The host disposition is SIG_DFL, so raise() cannot re-enter FEX. When the guest signal being set up
+  // is itself a SIGSEGV we are inside FEX's host SIGSEGV handler, where the kernel blocks SIGSEGV: unblock it, as
+  // force_sigsegv does, or the raise would stay pending and only this thread would exit.
+  uint64_t SegvMask = 1ULL << (SIGSEGV - 1);
+  ::syscall(SYS_rt_sigprocmask, SIG_UNBLOCK, &SegvMask, nullptr, 8);
+  ::raise(SIGSEGV);
+
+  // Unreachable barring a blocked SIGSEGV: nothing has set up a guest frame to return into.
+  ::syscall(SYS_exit, 128 + SIGSEGV);
+  FEX_UNREACHABLE;
+}
+
 void SignalDelegator::QueueSignal(pid_t tgid, pid_t tid, int Signal, siginfo_t* info, bool IgnoreMask) {
   bool WasIgnored {};
   bool WasMasked {};
@@ -951,11 +1140,35 @@ void SignalDelegator::QueueSignal(pid_t tgid, pid_t tid, int Signal, siginfo_t* 
   }
 }
 
+void SignalDelegator::PrepareForcedGuestSignal(FEX::HLE::ThreadStateObject* Thread, int Signal) {
+  const uint64_t SignalMask = 1ULL << (Signal - 1);
+  const bool Blocked = Thread->SignalInfo.CurrentSignalMask.Val & SignalMask;
+
+  GuestSigAction Action {};
+  RegisterGuestSignalHandler(Signal, nullptr, &Action);
+  const bool Ignored = Action.sigaction_handler.handler == SIG_IGN;
+
+  if (!Blocked && !Ignored) {
+    return;
+  }
+
+  // force_sig_info_to_task(): a forced signal that is blocked or ignored gets the default disposition and is unblocked.
+  Action.sigaction_handler.handler = SIG_DFL;
+  RegisterGuestSignalHandler(Signal, &Action, nullptr);
+  if (Blocked) {
+    GuestSigProcMask(Thread, SIG_UNBLOCK, &SignalMask, nullptr);
+  }
+}
+
 SignalDelegator::SignalDelegator(FEXCore::Context::Context* _CTX, const std::string_view ApplicationName, bool SupportsAVX, bool SupportsSVE256)
   : CTX {_CTX}
   , ApplicationName {ApplicationName}
   , SupportsAVX {SupportsAVX}
   , SupportsSVE256 {SupportsSVE256} {
+  if (SignalTrace()) {
+    SigTrace::Init();
+  }
+
   // Signal zero isn't real
   HostHandlers[0].Installed = true;
 
@@ -1118,21 +1331,39 @@ void SignalDelegator::RegisterTLSState(FEX::HLE::ThreadStateObject* Thread) {
   }
 }
 
-void SignalDelegator::UninstallTLSState(FEX::HLE::ThreadStateObject* Thread) {
-  FEXCore::Allocator::munmap(Thread->SignalInfo.AltStackPtr, SIGSTKSZ * 16);
-
-  Thread->SignalInfo.AltStackPtr = nullptr;
-
+void SignalDelegator::ReleaseAltStack(FEX::HLE::ThreadStateObject* Thread) {
+  // Uninstall the alt stack before unmapping it, so a signal arriving in between is not delivered onto unmapped memory.
   stack_t altstack {};
   altstack.ss_flags = SS_DISABLE;
-
-  // Uninstall the alt stack
   const int Result = sigaltstack(&altstack, nullptr);
   if (Result == -1) {
     LogMan::Msg::EFmt("Failed to uninstall alternative signal stack {}", strerror(errno));
   }
 
+  FEXCore::Allocator::munmap(Thread->SignalInfo.AltStackPtr, SIGSTKSZ * 16);
+  Thread->SignalInfo.AltStackPtr = nullptr;
+  Thread->SignalInfo.AltStackReleaseDeferred = false;
+}
+
+void SignalDelegator::UninstallTLSState(FEX::HLE::ThreadStateObject* Thread) {
+  // A guest thread can leave from inside a signal handler that FEX runs on this alt stack: Wine terminates another
+  // thread with SIGQUIT, and when that thread is inside a trapped syscall its handler calls exit() right there. Unmapping
+  // the stack we are standing on faults on the next stack access and kills the process, so in that case keep it and
+  // release it once the thread is back on its own stack.
+  stack_t Current {};
+  if (sigaltstack(nullptr, &Current) == 0 && (Current.ss_flags & SS_ONSTACK)) {
+    Thread->SignalInfo.AltStackReleaseDeferred = true;
+  } else {
+    ReleaseAltStack(Thread);
+  }
+
   FEXCore::Allocator::UninstallTLSData(Thread->Thread);
+}
+
+void SignalDelegator::ReleaseDeferredTLSState(FEX::HLE::ThreadStateObject* Thread) {
+  if (Thread->SignalInfo.AltStackReleaseDeferred) {
+    ReleaseAltStack(Thread);
+  }
 }
 
 void SignalDelegator::FrontendRegisterHostSignalHandler(int Signal, bool Required) {
@@ -1277,6 +1508,7 @@ static void CheckForPendingSignals(const FEX::HLE::ThreadStateObject* Thread) {
   if (PendingSignals != 0) {
     for (int i = 0; i < 64; ++i) {
       if (PendingSignals & (1ULL << i)) {
+        SigTrace::Log(Thread->ThreadInfo.TID, SigTrace::Reraise, i + 1, Thread->SignalInfo.CurrentSignalMask.Val, Thread->SignalInfo.PendingSignals);
         FHU::Syscalls::tgkill(Thread->ThreadInfo.PID, Thread->ThreadInfo.TID, i + 1);
         // We might not even return here which is spooky
       }
@@ -1317,6 +1549,11 @@ uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread, 
     }
 
     ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &HostMask, nullptr, 8);
+    // Wine brackets every server call with a block/restore pair (tens of thousands per second): only the ones made inside a guest
+    // signal handler are interesting.
+    if (Thread->Thread->CurrentFrame->SignalHandlerRefCounter != 0) {
+      SigTrace::Log(Thread->ThreadInfo.TID, SigTrace::ProcMask, how, *set, Thread->SignalInfo.CurrentSignalMask.Val);
+    }
   }
 
   if (oldset) {

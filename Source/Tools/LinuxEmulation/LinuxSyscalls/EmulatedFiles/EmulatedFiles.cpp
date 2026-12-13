@@ -10,6 +10,7 @@ $end_info$
 
 #include "Common/CPUInfo.h"
 #include "Common/FDUtils.h"
+#include "LinuxSyscalls/PtraceEmu.h"
 #include "LinuxSyscalls/Syscalls.h"
 #include "LinuxSyscalls/EmulatedFiles/EmulatedFiles.h"
 
@@ -24,6 +25,8 @@ $end_info$
 
 #include <git_version.h>
 
+#include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
@@ -593,6 +596,14 @@ EmulatedFDManager::EmulatedFDManager(FEXCore::Context::Context* ctx)
   FDReadCreators[procAuxv] = &EmulatedFDManager::ProcAuxv;
   FDReadCreators["/proc/self/auxv"] = &EmulatedFDManager::ProcAuxv;
 
+  // /proc/<pid>/status: on a real kernel this reports the process's own state, so the two debugger-facing lines
+  // must not be the host FEX process's values. Our host state is FEX's, not the emulated process's, so rewrite
+  // Seccomp: to the emulated seccomp mode (ThreadStateObject::SeccompMode) and TracerPid: to the emulated
+  // tracer state. Every other line is passed through from the host file unchanged: nothing else is fabricated.
+  fextl::string procStatus = fextl::fmt::format("/proc/{}/status", getpid());
+  FDReadCreators[procStatus] = &EmulatedFDManager::ProcStatus;
+  FDReadCreators["/proc/self/status"] = &EmulatedFDManager::ProcStatus;
+
   if (ThreadsConfig > 1) {
     cpus_online = fextl::fmt::format("0-{}", ThreadsConfig - 1);
   } else {
@@ -602,6 +613,22 @@ EmulatedFDManager::EmulatedFDManager(FEXCore::Context::Context* ctx)
 
 EmulatedFDManager::~EmulatedFDManager() {}
 
+// "/proc/<pid>/maps" of any process, or "/proc/self/maps". Lookups use the path of the opened fd, so a
+// "/proc/self/maps" open arrives here in its "/proc/<pid>/maps" form.
+static bool IsProcMapsPath(const char* Path) {
+  if (strncmp(Path, "/proc/", 6) != 0) {
+    return false;
+  }
+  const char* P = Path + 6;
+  if (!isdigit(*P)) {
+    return strcmp(P, "self/maps") == 0;
+  }
+  while (isdigit(*P)) {
+    ++P;
+  }
+  return strcmp(P, "/maps") == 0;
+}
+
 int32_t EmulatedFDManager::Open(const char* pathname, int flags, uint32_t mode) {
   if (!pathname) {
     return -1;
@@ -610,10 +637,160 @@ int32_t EmulatedFDManager::Open(const char* pathname, int flags, uint32_t mode) 
   const auto Creator = FDReadCreators.find(pathname);
 
   if (Creator == FDReadCreators.end()) {
+    if (pathname && IsProcMapsPath(pathname)) {
+      return ProcMaps(CTX, AT_FDCWD, pathname, flags, mode);
+    }
     return -1;
   }
 
   return Creator->second(CTX, AT_FDCWD, pathname, flags, mode);
+}
+
+int32_t EmulatedFDManager::ProcMaps(FEXCore::Context::Context* ctx, int32_t fd, const char* pathname, int32_t flags, mode_t mode) {
+  int HostFD = ::open(pathname, O_RDONLY | O_CLOEXEC);
+  if (HostFD < 0) {
+    return -1;
+  }
+  // A failure here returns -1, which leaves the guest with the host file it opened (unfiltered) instead of a
+  // successful-looking but truncated synthesized one.
+  fextl::string In;
+  char Buf[65536];
+  for (;;) {
+    const ssize_t Len = ::read(HostFD, Buf, sizeof(Buf));
+    if (Len > 0) {
+      In.append(Buf, Len);
+    } else if (Len == 0) {
+      break;
+    } else if (errno != EINTR) {
+      LogMan::Msg::EFmt("ProcMaps: reading {} failed: {}", pathname, errno);
+      ::close(HostFD);
+      return -1;
+    }
+  }
+  ::close(HostFD);
+
+  // On x86-64 every user mapping of a process lies below TASK_SIZE_MAX, (1 << 47) - PAGE_SIZE (the only line above it
+  // is [vsyscall], which FEX does not provide). Under FEX the host file also lists FEX itself, the AArch64 host
+  // libraries and the host vdso, all placed above that limit: they are not mappings of the emulated process, and a
+  // reader that resolves a library by name (e.g. "libc.so.6") would pick the host's AArch64 copy. Drop those lines;
+  // everything below the limit is passed through unchanged.
+  constexpr uint64_t X86_64TaskSizeMax = (1ULL << 47) - 4096;
+  fextl::string Out;
+  Out.reserve(In.size());
+  size_t Pos = 0;
+  while (Pos < In.size()) {
+    size_t Eol = In.find('\n', Pos);
+    const size_t End = Eol == fextl::string::npos ? In.size() : Eol + 1;
+    const uint64_t Start = strtoull(In.c_str() + Pos, nullptr, 16);
+    if (Start < X86_64TaskSizeMax) {
+      Out.append(In, Pos, End - Pos);
+    }
+    Pos = End;
+  }
+
+  int NewFD = GenTmpFD(pathname, flags);
+  if (NewFD < 0) {
+    LogMan::Msg::EFmt("ProcMaps: memfd_create failed: {}", errno);
+    return -1;
+  }
+  for (size_t Done = 0; Done < Out.size();) {
+    const ssize_t Wrote = ::write(NewFD, Out.data() + Done, Out.size() - Done);
+    if (Wrote > 0) {
+      Done += Wrote;
+    } else if (Wrote < 0 && errno == EINTR) {
+      continue;
+    } else {
+      LogMan::Msg::EFmt("ProcMaps: writing the synthesized file failed: {}", errno);
+      ::close(NewFD);
+      return -1;
+    }
+  }
+  if (::lseek(NewFD, 0, SEEK_SET) != 0) {
+    LogMan::Msg::EFmt("ProcMaps: lseek failed: {}", errno);
+    ::close(NewFD);
+    return -1;
+  }
+  SealTmpFD(NewFD);
+  return NewFD;
+}
+
+int32_t EmulatedFDManager::ProcStatus(FEXCore::Context::Context* ctx, int32_t fd, const char* pathname, int32_t flags, mode_t mode) {
+  char Buf[8192];
+  ssize_t Len = 0;
+  {
+    // Read the host's own status (this FEX process), then patch the two lines that describe the emulated process.
+    int HostFD = ::open("/proc/self/status", O_RDONLY | O_CLOEXEC);
+    if (HostFD >= 0) {
+      Len = ::read(HostFD, Buf, sizeof(Buf) - 1);
+      ::close(HostFD);
+    }
+  }
+  if (Len < 0) {
+    Len = 0;
+  }
+  Buf[Len] = '\0';
+
+  // Emulated seccomp mode (SECCOMP_MODE_DISABLED/STRICT/FILTER), matching seccomp(2)/prctl(PR_GET_SECCOMP).
+  uint32_t SeccompMode = SECCOMP_MODE_DISABLED;
+  if (auto* Thread = FEX::HLE::ThreadManager::GetCurrentThreadObject()) {
+    SeccompMode = Thread->SeccompMode;
+  }
+
+  fextl::string Out;
+  Out.reserve(Len + 64);
+  const char* Cursor = Buf;
+  while (*Cursor) {
+    const char* Eol = strchr(Cursor, '\n');
+    const size_t LineLen = Eol ? static_cast<size_t>(Eol - Cursor) + 1 : strlen(Cursor);
+    if (strncmp(Cursor, "Seccomp:", 8) == 0) {
+      Out += fextl::fmt::format("Seccomp:\t{}\n", SeccompMode);
+    } else if (strncmp(Cursor, "TracerPid:", 10) == 0) {
+      // Linux reports the pid of the process's *ptracer* (fs/proc/array.c task_state -> ptrace_parent). If the
+      // emulated process is traced by an in-guest tracer (PtraceEmu emulates PTRACE_TRACEME/SYSCALL), the host
+      // TracerPid is that tracer, so it is passed through unchanged. Otherwise the emulated process genuinely
+      // has no tracer - the host value, if any, belongs to a debugger outside the emulated world that the
+      // emulated process cannot see - so a real kernel would report 0. Nothing is hidden either way.
+      if (FEX::HLE::PtraceEmu::IsAttached()) {
+        Out.append(Cursor, LineLen);
+      } else {
+        Out += "TracerPid:\t0\n";
+      }
+    } else {
+      Out.append(Cursor, LineLen);
+      if (!Eol) {
+        break;
+      }
+    }
+    if (!Eol) {
+      break;
+    }
+    Cursor = Eol + 1;
+  }
+
+  int NewFD = GenTmpFD(pathname, flags);
+  if (NewFD < 0) {
+    LogMan::Msg::EFmt("ProcMaps: memfd_create failed: {}", errno);
+    return -1;
+  }
+  for (size_t Done = 0; Done < Out.size();) {
+    const ssize_t Wrote = ::write(NewFD, Out.data() + Done, Out.size() - Done);
+    if (Wrote > 0) {
+      Done += Wrote;
+    } else if (Wrote < 0 && errno == EINTR) {
+      continue;
+    } else {
+      LogMan::Msg::EFmt("ProcMaps: writing the synthesized file failed: {}", errno);
+      ::close(NewFD);
+      return -1;
+    }
+  }
+  if (::lseek(NewFD, 0, SEEK_SET) != 0) {
+    LogMan::Msg::EFmt("ProcMaps: lseek failed: {}", errno);
+    ::close(NewFD);
+    return -1;
+  }
+  SealTmpFD(NewFD);
+  return NewFD;
 }
 
 int32_t EmulatedFDManager::ProcAuxv(FEXCore::Context::Context* ctx, int32_t fd, const char* pathname, int32_t flags, mode_t mode) {

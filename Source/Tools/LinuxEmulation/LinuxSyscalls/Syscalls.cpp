@@ -15,6 +15,8 @@ $end_info$
 
 #include "LinuxSyscalls/LinuxAllocator.h"
 #include "LinuxSyscalls/SignalDelegator.h"
+#include "LinuxSyscalls/PtraceEmu.h"
+#include <limits.h>
 #include "LinuxSyscalls/Syscalls.h"
 #include "LinuxSyscalls/Syscalls/Thread.h"
 #include "LinuxSyscalls/Utils/Threads.h"
@@ -235,6 +237,12 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
       return -ENOENT;
     }
 
+    if (PtraceEmu::IsAttached()) {
+      // A ptrace tracer reads /proc/<pid>/exe after PTRACE_EVENT_EXEC and expects the guest binary, not FEX.
+      char Resolved[PATH_MAX];
+      PtraceEmu::RecordExecPath(pathname[0] == '/' ? std::string(pathname) : std::string(realpath(Filename.c_str(), Resolved) ? Resolved : pathname));
+    }
+
     int pid = getpid();
 
     char PidSelfPath[50];
@@ -332,7 +340,12 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
   // - seccomp inheritance
   // - FEXServer FD inheritance (unshare(CLONE_NEWNET))
   // - FD_CLOEXEC set on FD on anonymous file FD.
-  const bool NeedsEnvpCopy = (IsFDExec && !(IsBinfmtCompatible || IsOtherELF)) || HasSeccomp || NeedsFDCopy || NeedsLoaderFD;
+  // The FD to execute is handed to the next FEX through `FEX_EXECVEFD`: an FD execveat that binfmt_misc can't handle,
+  // or a path exec that has to keep its resolved host ELF open.
+  // Seccomp inheritance alone must not take this path: a path exec has no FD to hand over (Args.dirfd is AT_FDCWD), and
+  // an FD exec of a foreign ELF goes straight to the kernel, which still needs AT_EMPTY_PATH.
+  const bool NeedsExecveFD = (IsFDExec && !(IsBinfmtCompatible || IsOtherELF)) || NeedsFDCopy || NeedsLoaderFD;
+  const bool NeedsEnvpCopy = NeedsExecveFD || HasSeccomp;
 
   // We are trying to execute a shebang handled by a different architecture interpreter (e.g. /usr/bin/python from the host FS).
   // In this case we just defer to the kernel.
@@ -348,7 +361,7 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
       }
     }
 
-    if (!IsBinfmtCompatible || NeedsFDCopy) {
+    if (NeedsExecveFD) {
       if (NeedsFDCopy) {
         // FEX needs the FD to live past execve when binfmt_misc isn't used,
         // so duplicate the FD if FD_CLOEXEC is set, which removes the FD_CLOEXEC flag.
@@ -439,9 +452,10 @@ uint64_t ExecveHandler(FEXCore::Core::CpuStateFrame* Frame, const char* pathname
 
     // It is valid to provide nullptr first argument.
     if (*OldArgv) {
-      // The direct fallback uses the executable path as argv[0]. An FD-backed load uses the
-      // binfmt preserve-argv0 layout, so the caller-supplied argv[0] has to stay in the vector.
-      if (!NeedsLoaderFD) {
+      // The direct fallback uses the executable path as argv[0]. An FD-backed load (an FD execveat or
+      // the path-backed loader FD) uses the binfmt preserve-argv0 layout, so the caller-supplied
+      // argv[0] has to stay in the vector.
+      if (!IsFDExec && !NeedsLoaderFD) {
         ++OldArgv;
       }
       while (*OldArgv) {
@@ -814,6 +828,12 @@ SyscallHandler::SyscallHandler(FEXCore::Context::Context* _CTX, FEX::HLE::Signal
 
   SignalDelegation->RegisterHostSignalHandler(SIGSEGV, HandleSegfault, true);
 
+  // A guest `int3` is a host SIGTRAP. Install FEX's handler even when the guest registered none, so a ptrace
+  // tracer's breakpoint can be turned into an emulated signal-delivery stop (see PtraceEmu.h) instead of the
+  // host kernel's default action.
+  SignalDelegation->RegisterHostSignalHandler(
+    SIGTRAP, [](FEXCore::Core::InternalThreadState*, int, void*, void*) { return false; }, true);
+
   ExtendedMetaData = FEX::VolatileMetadata::ParseExtendedVolatileMetadata(FEXCore::Config::Get_EXTENDEDVOLATILEMETADATA()());
 }
 
@@ -834,6 +854,14 @@ void SyscallHandler::HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame, uint
 
     Thread->Thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RAX] = Result & Mask;
   };
+
+  if (FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame)->SyscallUserDispatch.Enabled) [[unlikely]] {
+    const auto Result = SeccompEmulator.ExecuteSyscallUserDispatch(Frame, JITPC, GetArg(Is64Bit, Frame, 0));
+    if (Result.EarlyReturn) {
+      SetResult(Frame, Result.Result);
+      return;
+    }
+  }
 
   if (SeccompEmulator.HasFilter(Frame)) {
     FEX::HLE::SyscallArguments Args {
@@ -856,9 +884,25 @@ void SyscallHandler::HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame, uint
     }
   }
 
-  const auto SyscallNum = GetArg(Is64Bit, Frame, 0);
+  auto SyscallNum = GetArg(Is64Bit, Frame, 0);
+
+  // Emulated ptrace syscall stops: a tracer that resumed us with PTRACE_SYSCALL sees entry/exit stops with the
+  // x86-64 view of the syscall (see PtraceEmu.h).
+  uint64_t TraceArgs[6] {};
+  const bool ReportStops = Is64Bit && PtraceEmu::WantsSyscallStops();
+  if (ReportStops) {
+    for (unsigned i = 0; i < 6; ++i) {
+      TraceArgs[i] = GetArg(Is64Bit, Frame, i + 1);
+    }
+    SyscallNum = PtraceEmu::SyscallEntryStop(Frame, SyscallNum, TraceArgs); // the tracer may have changed the syscall
+  }
+
   if (SyscallNum >= Definitions.size()) {
-    SetResult(Frame, -ENOSYS);
+    uint64_t Result = -ENOSYS;
+    if (ReportStops && PtraceEmu::WantsSyscallStops()) {
+      Result = PtraceEmu::SyscallExitStop(Frame, SyscallNum, TraceArgs, Result);
+    }
+    SetResult(Frame, Result);
     return;
   }
 
@@ -891,6 +935,24 @@ void SyscallHandler::HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame, uint
 #ifdef DEBUG_STRACE
   Strace(Frame, Result);
 #endif
+
+  if constexpr (Is64Bit) {
+    PtraceEmu::ApplyPendingFlush(Frame);
+    // clone/fork/vfork/clone3 returned 0: this is the child. A forked child is not traced.
+    if (Result == 0 && (SyscallNum == 56 || SyscallNum == 57 || SyscallNum == 58 || SyscallNum == 435)) {
+      constexpr uint64_t CloneVM = 0x100;
+      uint64_t Flags = 0;
+      if (SyscallNum == 56) {
+        Flags = GetArg(Is64Bit, Frame, 1);
+      } else if (SyscallNum == 435) {
+        Flags = *reinterpret_cast<const uint64_t*>(GetArg(Is64Bit, Frame, 1)); // struct clone_args::flags
+      }
+      PtraceEmu::OnForkedChild((Flags & CloneVM) != 0);
+    }
+    if (ReportStops && PtraceEmu::WantsSyscallStops()) {
+      Result = PtraceEmu::SyscallExitStop(Frame, SyscallNum, TraceArgs, Result);
+    }
+  }
   SetResult(Frame, Result);
 }
 
@@ -906,9 +968,13 @@ void SyscallHandler::HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) {
     HandleSyscallImpl<false>(Frame, JITPC);
   }
 
-  // Skip past the `syscall` or `int 0x80` instruction. Both of which are 2-bytes.
+  // Skip past the `syscall` or `int 0x80` instruction (both are 2 bytes) unless a ptrace tracer rewrote RIP.
   auto Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
-  Thread->Thread->CurrentFrame->State.rip += 2;
+  if (const uint64_t NewRip = PtraceEmu::TakePendingRip()) {
+    Thread->Thread->CurrentFrame->State.rip = NewRip;
+  } else {
+    Thread->Thread->CurrentFrame->State.rip += 2;
+  }
 }
 
 #ifdef DEBUG_STRACE
@@ -969,6 +1035,9 @@ void SyscallHandler::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThr
     // Code maps are closed upon fork in the child
     FM.SetProtectedCodeMapFD(-1);
 
+    // Syscall User Dispatch is not inherited by a forked child.
+    FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(LiveThread)->SyscallUserDispatch = {};
+
     VMATracking.Mutex.StealAndDropActiveLocks();
     CodeCachePatchingMutex.StealAndDropActiveLocks();
   } else {
@@ -985,10 +1054,16 @@ void SyscallHandler::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThr
 void SyscallHandler::RegisterTLSState(FEX::HLE::ThreadStateObject* Thread) {
   SignalDelegation->RegisterTLSState(Thread);
   ThunkHandler->RegisterTLSState(Thread);
+  FEX::HLE::ThreadManager::SetCurrentThreadObject(Thread);
 }
 
 void SyscallHandler::UninstallTLSState(FEX::HLE::ThreadStateObject* Thread) {
   SignalDelegation->UninstallTLSState(Thread);
+  FEX::HLE::ThreadManager::SetCurrentThreadObject(nullptr);
+}
+
+void SyscallHandler::ReleaseDeferredTLSState(FEX::HLE::ThreadStateObject* Thread) {
+  SignalDelegation->ReleaseDeferredTLSState(Thread);
 }
 
 static bool isHEX(char c) {

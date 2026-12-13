@@ -15,6 +15,7 @@ $end_info$
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
+#include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/fextl/vector.h>
 #include <FEXCore/Utils/InterruptableConditionVariable.h>
 #include <FEXCore/Utils/Profiler.h>
@@ -68,6 +69,9 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
     SignalDelegator* Delegator {};
 
     void* AltStackPtr {};
+    // Set when the thread left the guest (exit) while running on AltStackPtr: the stack could not be released under
+    // itself and is released once the thread is back on its own stack (ReleaseDeferredTLSState).
+    bool AltStackReleaseDeferred {};
     stack_t GuestAltStack {
       .ss_sp = nullptr,
       .ss_flags = SS_DISABLE, // By default the guest alt stack is disabled
@@ -89,6 +93,42 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
   uint32_t SeccompMode {SECCOMP_MODE_DISABLED};
   fextl::vector<FEX::HLE::SeccompFilterInfo*> Filters {};
   std::atomic<bool> PrctlSetPending {false};
+
+  // Set to the address just past the syscall instruction when a SECCOMP_RET_TRAP has been queued for that syscall,
+  // zero otherwise. The next guest signal frame is entered with this address in its ucontext, the way Linux reports a
+  // seccomp trap for the instruction following the syscall. It is consumed by HandleDispatcherGuestSignal and
+  // deliberately differs from the CpuStateFrame's RIP at trap time (the syscall instruction itself), which is what
+  // makes rt_sigreturn take the path that restores the guest handler's registers. See the SECCOMP_RET_TRAP handling
+  // in SeccompEmulator for the Linux semantics this reproduces.
+  uint64_t SeccompTrapRIP {};
+
+  // Syscall User Dispatch state (prctl(PR_SET_SYSCALL_USER_DISPATCH)). Emulated rather than passed to the host kernel, whose
+  // dispatch would apply to FEX's own syscalls. Per thread like Linux: not inherited by clone or fork, gone after execve.
+  struct {
+    uint64_t Offset;
+    uint64_t Length;
+    uint64_t Selector;
+    bool Enabled;
+  } SyscallUserDispatch {};
+
+  // Host stack pointer that guest code currently runs at when it is not the dispatcher's own level: a guest signal handler
+  // entered from the C++ half of a syscall runs below that handler's frames. 0 means ReturningStackLocation. Lets rt_sigreturn
+  // drop abandoned syscall-handler frames instead of leaking them.
+  uint64_t JITStackSP {};
+
+  // Guest frames of the synchronous SIGSYS of trapped syscalls (seccomp or Syscall User Dispatch) whose handler has not
+  // done rt_sigreturn yet, newest last. A handler may never return: it can switch to another context instead (Wine and
+  // Windows code do this for NtContinue). Linux keeps nothing besides the guest frame, but FEX keeps the frame's host
+  // state on the host stack, so delivery uses this to find frames the guest has abandoned and reuse their host stack.
+  struct TrapSignalFrame {
+    uint64_t GuestFrame;   ///< guest RSP the handler was entered with (the frame lies at and above it)
+    uint64_t GuestRSP;     ///< guest RSP of the code that made the trapped syscall
+    uint64_t JITStackSP;   ///< JITStackSP of that code (the host stack level it ran at)
+    uint64_t ContextBackup; ///< host address of the frame's ContextBackup
+  };
+  static constexpr size_t MaxTrapSignalFrames = 16;
+  TrapSignalFrame TrapSignalFrames[MaxTrapSignalFrames] {};
+  size_t TrapSignalFrameCount {};
 
   // personality emulation.
   uint32_t persona {};
@@ -187,6 +227,11 @@ public:
     return static_cast<FEX::HLE::ThreadStateObject*>(Thread->FrontendPtr);
   }
 
+  ///< The ThreadStateObject of the calling thread (null before the frontend registers it). Lets code without a
+  ///< CpuStateFrame - e.g. the synthesized /proc/<pid>/status - read the calling thread's emulated state.
+  static FEX::HLE::ThreadStateObject* GetCurrentThreadObject();
+  static void SetCurrentThreadObject(FEX::HLE::ThreadStateObject* Thread);
+
   FEX::HLE::ThreadStateObject* CreateThread(const FEXCore::Core::CPUState* NewThreadState = nullptr, uint64_t ParentTID = 0,
                                             FEX::HLE::ThreadStateObject* InheritThread = nullptr);
   void TrackThread(FEX::HLE::ThreadStateObject* Thread) {
@@ -217,29 +262,41 @@ public:
   }
 
   void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* CallingThread, uint64_t Start, uint64_t Length) {
+    InvalidationStats Stats(CallingThread);
     std::lock_guard lk(ThreadCreationMutex);
 
     // Potential deferred since Thread might not be valid.
     // Thread object isn't valid very early in frontend's initialization.
     // To be more optimal the frontend should provide this code with a valid Thread object earlier.
     auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSectionWithFallback(CTX->GetCodeInvalidationMutex(), CallingThread);
-    CTX->InvalidateCodeBuffersCodeRange(Start, Length);
-    for (auto& Thread : Threads) {
-      CTX->InvalidateThreadCachedCodeRange(Thread->Thread, Start, Length);
+    const bool HadCode = CTX->InvalidateCodeBuffersCodeRange(Start, Length);
+    if (HadCode) {
+      for (auto& Thread : Threads) {
+        CTX->InvalidateThreadCachedCodeRange(Thread->Thread, Start, Length, true);
+      }
+    } else {
+      // No code buffer had translated code in the range, so no thread's lookup cache can refer to it. Do not visit
+      // every thread (a process with ~200 threads calls this for every mmap/munmap/mprotect): invalidate the
+      // per-thread executable-range caches lazily instead.
+      CTX->InvalidateExecutableRangeCaches();
     }
   }
 
   void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* CallingThread, uint64_t Start, uint64_t Length,
                                 FEXCore::Context::CodeRangeInvalidationFn after_callback) {
+    InvalidationStats Stats(CallingThread);
     std::lock_guard lk(ThreadCreationMutex);
 
     // Potential deferred since Thread might not be valid.
     // Thread object isn't valid very early in frontend's initialization.
     // To be more optimal the frontend should provide this code with a valid Thread object earlier.
     auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSectionWithFallback(CTX->GetCodeInvalidationMutex(), CallingThread);
-    CTX->InvalidateCodeBuffersCodeRange(Start, Length);
-    for (auto& Thread : Threads) {
-      CTX->InvalidateThreadCachedCodeRange(Thread->Thread, Start, Length);
+    if (CTX->InvalidateCodeBuffersCodeRange(Start, Length)) {
+      for (auto& Thread : Threads) {
+        CTX->InvalidateThreadCachedCodeRange(Thread->Thread, Start, Length, true);
+      }
+    } else {
+      CTX->InvalidateExecutableRangeCaches();
     }
 
     // Callback while holding the locks.
@@ -251,6 +308,21 @@ public:
   }
 
 private:
+  // Accounts one code-range invalidation (count and cycles) to the calling thread's live stats.
+  struct InvalidationStats {
+    explicit InvalidationStats(FEXCore::Core::InternalThreadState* Thread)
+      : Thread {Thread}
+      , Begin {Thread && Thread->ThreadStats ? FEXCore::SHMStats::GetCycleCounter() : 0} {}
+    ~InvalidationStats() {
+      if (Thread && Thread->ThreadStats) {
+        Thread->ThreadStats->AccumulatedInvalidationCount += 1;
+        Thread->ThreadStats->AccumulatedInvalidationTime += FEXCore::SHMStats::GetCycleCounter() - Begin;
+      }
+    }
+    FEXCore::Core::InternalThreadState* Thread;
+    uint64_t Begin;
+  };
+
   StatAlloc Stat;
   FEXCore::Context::Context* CTX;
   FEX::HLE::SignalDelegator* SignalDelegation;

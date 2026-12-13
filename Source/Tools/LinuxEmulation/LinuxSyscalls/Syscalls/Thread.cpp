@@ -8,6 +8,7 @@ $end_info$
 #include "CodeLoader.h"
 
 #include "LinuxSyscalls/SignalDelegator.h"
+#include "LinuxSyscalls/SignalTrace.h"
 #include "LinuxSyscalls/Syscalls.h"
 #include "LinuxSyscalls/Syscalls/Thread.h"
 #include "LinuxSyscalls/x64/Syscalls.h"
@@ -42,6 +43,12 @@ $end_info$
 #include <sys/wait.h>
 #include <unistd.h>
 #include <sys/fsuid.h>
+
+#ifndef PR_SET_SYSCALL_USER_DISPATCH
+#define PR_SET_SYSCALL_USER_DISPATCH 59
+#define PR_SYS_DISPATCH_OFF 0
+#define PR_SYS_DISPATCH_ON 1
+#endif
 
 ARG_TO_STR(idtype_t, "%u")
 
@@ -500,6 +507,31 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
                             return FEX::HLE::_SyscallHandler->SeccompEmulator.Handle(Frame, Operation, 0, reinterpret_cast<void*>(arg3));
                           }
                           case PR_GET_SECCOMP: return FEX::HLE::_SyscallHandler->SeccompEmulator.GetSeccomp(Frame);
+                          case PR_SET_SYSCALL_USER_DISPATCH: {
+                            // Linux's task_set_syscall_user_dispatch(). Never forwarded: the host would dispatch FEX's own syscalls.
+                            auto& SUD = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame)->SyscallUserDispatch;
+                            switch (arg2) {
+                            case PR_SYS_DISPATCH_OFF:
+                              if (arg3 || arg4 || arg5) {
+                                return -EINVAL;
+                              }
+                              SUD = {};
+                              return 0;
+                            case PR_SYS_DISPATCH_ON:
+                              if (arg3 && arg3 + arg4 <= arg3) {
+                                return -EINVAL;
+                              }
+                              if (arg5 && arg5 >= SyscallHandler::TASK_MAX_64BIT) {
+                                return -EFAULT;
+                              }
+                              SUD.Offset = arg3;
+                              SUD.Length = arg4;
+                              SUD.Selector = arg5;
+                              SUD.Enabled = true;
+                              return 0;
+                            default: return -EINVAL;
+                            }
+                          }
                           case PR_GET_AUXV: {
                             if (arg4 || arg5) {
                               return -EINVAL;
@@ -532,6 +564,7 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
         return -EPERM;
       }
       Frame->State.gs_cached = addr;
+      Frame->State.gs_idx = 0; // as Linux: setting the base leaves a null selector
       Result = 0;
       break;
     case 0x1002: // ARCH_SET_FS
@@ -540,15 +573,14 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
         return -EPERM;
       }
       Frame->State.fs_cached = addr;
+      Frame->State.fs_idx = 0;
       Result = 0;
       break;
     case 0x1003: // ARCH_GET_FS
-      *reinterpret_cast<uint64_t*>(addr) = Frame->State.fs_cached;
-      Result = 0;
+      Result = FaultSafeUserMemAccess::CopyToUser(reinterpret_cast<uint64_t*>(addr), &Frame->State.fs_cached, sizeof(uint64_t)) ? -EFAULT : 0;
       break;
     case 0x1004: // ARCH_GET_GS
-      *reinterpret_cast<uint64_t*>(addr) = Frame->State.gs_cached;
-      Result = 0;
+      Result = FaultSafeUserMemAccess::CopyToUser(reinterpret_cast<uint64_t*>(addr), &Frame->State.gs_cached, sizeof(uint64_t)) ? -EFAULT : 0;
       break;
     case 0x3001:        // ARCH_CET_STATUS
       Result = -EINVAL; // We don't support CET, return EINVAL
@@ -584,6 +616,7 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
     // Save telemetry if we're exiting.
     FEX::HLE::_SyscallHandler->GetSignalDelegator()->SaveTelemetry();
     FEX::HLE::_SyscallHandler->TM.CleanupForExit();
+    FEX::HLE::SigTrace::CleanupForExit();
 
     syscall(SYSCALL_DEF(exit_group), status);
     // This will never be reached
