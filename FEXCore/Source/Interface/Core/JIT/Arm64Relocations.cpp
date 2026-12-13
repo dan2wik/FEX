@@ -95,11 +95,16 @@ void Arm64JITCore::InsertGuestRIPMove(ARMEmitter::Register Reg, uint64_t Constan
   MoveABI.GuestRIP.GuestRIP = Constant;
   MoveABI.GuestRIP.RegisterIndex = Reg.Idx();
 
-  // Pointers are required to fit within 48-bit VA space.
-  // TODO: Force 6-byte `MaxSize`, with sign extension to 64-bit. Current code not smart enough to handle negatives.
-  // 48-bit sign extension works because x86-64 guests only receive 47-bit VA space, with 48-bit being reserved for kernel.
-  // Additional quirk, "canonical" 48-bit pointers on x86-64, sign extend the 48-bit as well (Which is why kernel pointers are negative).
-  LoadConstant(ARMEmitter::Size::i64Bit, Reg, Constant, FEXCore::CPU::Arm64Emitter::PadType::AUTOPAD);
+  if (SupportCodeRelocations) {
+    // Guest pointers fit within 48-bit VA space, so the default slots are enough unless this constant is not a valid pointer.
+    const int Slots = std::max(RelocatedMoveSlots(RelocationTypes::RELOC_GUEST_RIP_MOVE, 0, CTX->Config.Is64BitMode), ConstantSlots(Constant));
+    MoveABI.GuestRIP.Slots = Slots;
+    LoadConstantSlots(Reg, Constant, Slots);
+  } else {
+    // This move is never patched, and zero slots make any attempt to patch it fail.
+    MoveABI.GuestRIP.Slots = 0;
+    LoadConstant(ARMEmitter::Size::i64Bit, Reg, Constant);
+  }
   Relocations.emplace_back(MoveABI);
 }
 
@@ -129,8 +134,10 @@ void Arm64JITCore::InsertGuestPatchableMove(FEXCore::CPU::RelocationTypes Type, 
   MoveABI.GuestPatchableData.ValueSize = ValueSize;
   MoveABI.GuestPatchableData.SiteAddress = SiteAddress;
 
-  // this might get patched on disk cache load
-  LoadConstant(ARMEmitter::Size::i64Bit, Reg, Value, FEXCore::CPU::Arm64Emitter::PadType::DOPAD);
+  // this might get patched on disk cache load, so reserve enough slots for any value the guest field can hold
+  const int Slots = std::max(RelocatedMoveSlots(Type, ValueSize, CTX->Config.Is64BitMode), ConstantSlots(Value));
+  MoveABI.GuestPatchableData.Slots = Slots;
+  LoadConstantSlots(Reg, Value, Slots);
   Relocations.emplace_back(MoveABI);
 }
 

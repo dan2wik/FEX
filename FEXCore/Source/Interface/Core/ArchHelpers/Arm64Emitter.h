@@ -119,6 +119,11 @@ public:
   };
   void LoadConstant(ARMEmitter::Size s, ARMEmitter::Register Reg, uint64_t Constant, PadType Pad = PadType::NOPAD, int MaxBytes = 0);
 
+  // Returns how many instructions LoadConstantSlots needs to load this 64-bit constant.
+  static int ConstantSlots(uint64_t Constant);
+  // Loads a 64-bit constant in exactly Slots instructions, or emits nothing and returns false if it does not fit.
+  bool LoadConstantSlots(ARMEmitter::Register Reg, uint64_t Constant, int Slots);
+
 protected:
   FEXCore::Context::ContextImpl* EmitterCTX;
 

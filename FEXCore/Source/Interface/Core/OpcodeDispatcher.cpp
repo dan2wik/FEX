@@ -22,6 +22,7 @@ $end_info$
 #include <FEXCore/IR/IR.h>
 #include <FEXCore/Utils/EnumUtils.h>
 #include <FEXCore/Utils/LogManager.h>
+#include <FEXCore/Utils/MathUtils.h>
 
 #include <FEXHeaderUtils/BitUtils.h>
 
@@ -4523,9 +4524,10 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
       A.Base = Add(GPRSize, _EntrypointOffset(GPRSize, Operand.Data.GPRIndirect.Displacement), A.Base);
     } else {
       if (Operand.Data.GPRIndirect.PatchableDisp) {
-        A.Base = Add(GPRSize, A.Base,
-                     _PatchableGuestData(OpSize::i64Bit, static_cast<int32_t>(Operand.Data.GPRIndirect.Displacement),
-                                         Op->PC + Operand.Data.GPRIndirect.DispOffset, 4));
+        // The patched displacement is the index, so a non-TSO access can use register offset addressing.
+        A.Index = _PatchableGuestData(OpSize::i64Bit, static_cast<int32_t>(Operand.Data.GPRIndirect.Displacement),
+                                      Op->PC + Operand.Data.GPRIndirect.DispOffset, 4);
+        A.IndexScale = 1;
       } else {
         A.Offset = static_cast<int32_t>(Operand.Data.GPRIndirect.Displacement);
       }
@@ -4578,7 +4580,15 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
     } else if (Operand.Data.SIB.PatchableDisp) {
       Ref PatchedDisp =
         _PatchableGuestData(OpSize::i64Bit, static_cast<int32_t>(Operand.Data.SIB.Offset), Op->PC + Operand.Data.SIB.DispOffset, 4);
-      if (A.Base) {
+      if (A.Base && !IsVSIB) {
+        // Fold the scaled index into the base, so the patched displacement can be the register offset.
+        if (A.Index) {
+          A.Base = A.IndexScale == 1 ? Add(GPRSize, A.Base, A.Index) :
+                                       _AddShift(GPRSize, A.Base, A.Index, ShiftType::LSL, FEXCore::ilog2(A.IndexScale));
+        }
+        A.Index = PatchedDisp;
+        A.IndexScale = 1;
+      } else if (A.Base) {
         A.Base = Add(OpSize::i64Bit, A.Base, PatchedDisp);
       } else {
         A.Base = PatchedDisp;
