@@ -883,18 +883,22 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
 
   auto Thread = Frame->Thread;
   FEXCORE_PROFILE_SCOPED("CompileBlock");
-  FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedJITTime);
 
   static_cast<ContextImpl*>(Thread->CTX)->SyscallHandler->PreCompile();
 
   // Invalidate might take a unique lock on this, to guarantee that during invalidation no code gets compiled
-  auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
+  // A contended wait is booked as JIT time, an uncontended lock reads no clock.
+  auto lk = GuardSignalDeferringSharedSectionTimedWait(CodeInvalidationMutex, Thread,
+                                                       Thread->ThreadStats ? &Thread->ThreadStats->AccumulatedJITTime : nullptr);
 
   // Is the code in the cache?
   // The backends only check L1 and L2, not L3
   if (auto HostCode = Thread->LookupCache->FindBlock(Thread, GuestRIP)) {
     return HostCode;
   }
+
+  // JIT time covers decode, disk cache and compile, not lookups that find the block.
+  FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedJITTime);
 
   Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
 

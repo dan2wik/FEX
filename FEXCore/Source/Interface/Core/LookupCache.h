@@ -40,6 +40,8 @@ private:
   friend struct GuestToHostMap;
   LookupCacheReadLockToken(FEXCore::Utils::WritePriorityMutex::Mutex& Mutex)
     : Lock {Mutex} {}
+  LookupCacheReadLockToken(FEXCore::Utils::WritePriorityMutex::Mutex& Mutex, std::try_to_lock_t)
+    : Lock {Mutex, std::try_to_lock} {}
   std::shared_lock<FEXCore::Utils::WritePriorityMutex::Mutex> Lock;
 };
 
@@ -54,6 +56,17 @@ struct GuestToHostMap {
   [[nodiscard]]
   LookupCacheReadLockToken AcquireReadLock() {
     return LookupCacheReadLockToken {Lock};
+  }
+
+  // Takes the read lock and adds the wait time to WaitStat only when the first try-lock fails.
+  [[nodiscard]]
+  LookupCacheReadLockToken AcquireReadLockTimedWait(uint64_t* WaitStat) {
+    LookupCacheReadLockToken Token {Lock, std::try_to_lock};
+    if (!Token.Lock.owns_lock()) {
+      FEXCore::SHMStats::AccumulationBlock<uint64_t> Wait {WaitStat};
+      Token.Lock.lock();
+    }
+    return Token;
   }
 
   struct BlockLinkTag {
@@ -194,10 +207,7 @@ public:
     // L2 and L3 need to be locked
     uintptr_t HostPtr {};
     {
-      std::optional<FEXCore::SHMStats::AccumulationBlock<uint64_t>> LockTime(
-        Thread->ThreadStats ? &Thread->ThreadStats->AccumulatedCacheReadLockTime : nullptr);
-      auto lk = Shared->AcquireReadLock();
-      LockTime.reset();
+      auto lk = Shared->AcquireReadLockTimedWait(Thread->ThreadStats ? &Thread->ThreadStats->AccumulatedCacheReadLockTime : nullptr);
 
       if (!DisableL2Cache()) {
         // Try L2
@@ -244,7 +254,12 @@ public:
     // Keeping track not L1 misses, but specifically L2/L3 hits.
     ++L2L3CacheHits;
 
-    const auto CurrentTime = std::chrono::system_clock::now();
+    // Read the clock only every 64th hit, since the clock read costs more than the rest of this function.
+    if ((L2L3CacheHits & 63) != 0) {
+      return;
+    }
+
+    const auto CurrentTime = std::chrono::steady_clock::now();
     const auto Period = CurrentTime - LastPeriod;
     if (Period >= SamplePeriod) {
       // If larger than the sample period then check if we need to increase L1 cache size.
@@ -491,7 +506,7 @@ private:
 
   size_t CurrentL1Entries = MIN_L1_ENTRIES;
   uint64_t L2L3CacheHits {};
-  std::chrono::time_point<std::chrono::system_clock> LastPeriod {};
+  std::chrono::time_point<std::chrono::steady_clock> LastPeriod {};
   constexpr static std::chrono::seconds SamplePeriod {1};
   FEX_CONFIG_OPT(DynamicL1CacheIncreaseCountHeuristic, DYNAMICL1CACHEINCREASECOUNTHEURISTIC);
   FEX_CONFIG_OPT(DynamicL1CacheDecreaseCountHeuristic, DYNAMICL1CACHEDECREASECOUNTHEURISTIC);
