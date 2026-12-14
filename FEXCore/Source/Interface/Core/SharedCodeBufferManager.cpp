@@ -15,6 +15,8 @@ namespace FEXCore::CPU {
 static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 16;
 // We don't want to move above 128MB atm because that means we will have to encode longer jumps
 static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 128;
+// Code at the hot end branches to exit thunks at the cold end and links to any other block with a b or bl.
+static_assert(MAX_CODE_SIZE <= 1024 * 1024 * 128);
 
 CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
   : AllocatedSize(Size) {
