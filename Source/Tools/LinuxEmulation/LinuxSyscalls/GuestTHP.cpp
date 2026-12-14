@@ -206,6 +206,11 @@ size_t GuestTHPPromoter::CollectGuestCandidates(Candidate* Out, size_t Max, uint
           return Count;
         }
         if (const auto Key = ExtentKeyLocked(*VMATracking, Addr)) {
+          // Extents that are done or waiting for a retry do not take a candidate slot.
+          const auto* E = FindExtent(Addr);
+          if (E->Key == Key && E->State != Status::Empty && Tick < E->RetryTick) {
+            continue;
+          }
           Out[Count++] = {Addr, Key};
         }
       }
