@@ -436,6 +436,8 @@ void* SyscallHandler::GuestMmap(bool Is64Bit, FEXCore::Core::InternalThreadState
       Thread, *static_cast<const VMATracking::ExecutableFileState&>(CachedSection->FileInfo).MappedCache, *CachedSection);
   }
 
+  GuestTHP.MaybeStart();
+
   return reinterpret_cast<void*>(Result);
 }
 

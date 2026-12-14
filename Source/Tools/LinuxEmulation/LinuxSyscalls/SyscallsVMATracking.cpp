@@ -41,6 +41,7 @@ auto VMAProt::fromSHM(int SHMFlg) -> VMAProt {
 auto VMAFlags::fromFlags(int Flags) -> VMAFlags {
   return VMAFlags {
     .Shared = (Flags & MAP_SHARED) != 0, // also includes MAP_SHARED_VALIDATE
+    .Stack = (Flags & (MAP_STACK | MAP_GROWSDOWN)) != 0,
   };
 }
 
@@ -178,6 +179,7 @@ VMATracking::VMACIterator VMATracking::FindVMAEntry(uint64_t GuestAddr) const {
 void VMATracking::TrackVMARange(FEXCore::Context::Context* CTX, MappedResource* MappedResource, uintptr_t Base, uintptr_t Offset,
                                 uintptr_t Length, VMAFlags Flags, VMAProt Prot) {
   Mutex.check_lock_owned_by_self_as_write();
+  Generation.fetch_add(1, std::memory_order_release);
 
   DeleteVMARange(CTX, Base, Length, MappedResource);
 
@@ -191,7 +193,7 @@ void VMATracking::TrackVMARange(FEXCore::Context::Context* CTX, MappedResource* 
     NextResVMA = PrevResVMA->ResourceNextVMA;
   }
 
-  auto [Iter, Inserted] = VMAs.emplace(Base, VMAEntry {MappedResource, PrevResVMA, NextResVMA, Base, Offset, Length, Flags, Prot});
+  auto [Iter, Inserted] = VMAs.emplace(Base, VMAEntry {MappedResource, PrevResVMA, NextResVMA, Base, Offset, Length, Flags, Prot, NextSerial++});
 
   LOGMAN_THROW_A_FMT(Inserted == true, "VMA Tracking corruption");
 
@@ -207,6 +209,7 @@ void VMATracking::TrackVMARange(FEXCore::Context::Context* CTX, MappedResource* 
 // freeing their associated MappedResource unless it is equal to PreservedMappedResource
 void VMATracking::DeleteVMARange(FEXCore::Context::Context* CTX, uintptr_t Base, uintptr_t Length, MappedResource* PreservedMappedResource) {
   Mutex.check_lock_owned_by_self_as_write();
+  Generation.fetch_add(1, std::memory_order_release);
 
   const auto Top = Base + Length;
 
@@ -269,8 +272,9 @@ void VMATracking::DeleteVMARange(FEXCore::Context::Context* CTX, uintptr_t Base,
         auto NewOffset = OffsetDiff + Top;
         auto NewLength = MapTop - Top;
 
-        auto [Iter, Inserted] = VMAs.emplace(Top, VMAEntry {Current->Resource, ReplaceAndErase ? Current->ResourcePrevVMA : Current,
-                                                            Current->ResourceNextVMA, Top, NewOffset, NewLength, Current->Flags, Current->Prot});
+        auto [Iter, Inserted] =
+          VMAs.emplace(Top, VMAEntry {Current->Resource, ReplaceAndErase ? Current->ResourcePrevVMA : Current, Current->ResourceNextVMA,
+                                      Top, NewOffset, NewLength, Current->Flags, Current->Prot, Current->Serial});
         LOGMAN_THROW_A_FMT(Inserted == true, "VMA tracking error");
         auto TrailingPart = &Iter->second;
         if (Current->Resource) {
@@ -301,6 +305,7 @@ void VMATracking::FlushPendingResourceDeletions() {
 // Change flags of mappings in a range and split the mappings if needed
 void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAProt NewProt) {
   Mutex.check_lock_owned_by_self_as_write();
+  Generation.fetch_add(1, std::memory_order_release);
 
   // Handle 0 size as no-op like the kernel
   if (Length == 0) {
@@ -378,7 +383,8 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
                                                           .Offset = NewOffset,
                                                           .Length = NewLength,
                                                           .Flags = CurrentFlags,
-                                                          .Prot = CurrentProt});
+                                                          .Prot = CurrentProt,
+                                                          .Serial = Current->Serial});
 
       if (!Inserted) {
         // We can't recover from this.
@@ -451,7 +457,8 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
                                                         .Offset = NewOffset,
                                                         .Length = NewLength,
                                                         .Flags = CurrentFlags,
-                                                        .Prot = CurrentProt});
+                                                        .Prot = CurrentProt,
+                                                        .Serial = Current->Serial});
 
     if (!Inserted) [[unlikely]] {
       // We can't recover from this.
@@ -490,7 +497,8 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
                                                            .Offset = NewOffset,
                                                            .Length = NewLength,
                                                            .Flags = CurrentFlags,
-                                                           .Prot = NewProt});
+                                                           .Prot = NewProt,
+                                                           .Serial = Current->Serial});
 
       if (!Inserted) [[unlikely]] {
         // We can't recover from this.
@@ -518,7 +526,8 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
                                                           .Offset = NewOffset,
                                                           .Length = NewLength,
                                                           .Flags = CurrentFlags,
-                                                          .Prot = CurrentProt});
+                                                          .Prot = CurrentProt,
+                                                          .Serial = Current->Serial});
 
       if (!Inserted) {
         // We can't recover from this.
@@ -537,6 +546,7 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
 
 // This matches the peculiarities algorithm used in linux ksys_shmdt (linux kernel 5.16, ipc/shm.c)
 uintptr_t VMATracking::DeleteSHMRegion(FEXCore::Context::Context* CTX, uintptr_t Base) {
+  Generation.fetch_add(1, std::memory_order_release);
 
   // Find first VMA at or after Base
   // Iterate until first SHM VMA, with matching offset, get length

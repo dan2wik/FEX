@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <tuple>
 
@@ -80,6 +81,7 @@ union VMAProt {
 
 struct VMAFlags {
   bool Shared : 1;
+  bool Stack  : 1; // MAP_STACK or MAP_GROWSDOWN
 
   static VMAFlags fromFlags(int Flags);
 };
@@ -97,6 +99,9 @@ struct VMAEntry {
 
   VMAFlags Flags;
   VMAProt Prot;
+
+  // Identifies the mmap that created this range; split parts keep it.
+  uint64_t Serial;
 };
 
 struct VMATracking {
@@ -105,6 +110,10 @@ struct VMATracking {
 
   // Memory ranges indexed by page aligned starting address
   fextl::map<uint64_t, VMAEntry> VMAs;
+
+  // Bumped on every change of VMAs, so lock-free readers can tell that a snapshot is stale.
+  std::atomic<uint64_t> Generation {0};
+  uint64_t NextSerial {1};
 
   using VMACIterator = decltype(VMAs)::const_iterator;
 

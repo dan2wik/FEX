@@ -782,6 +782,26 @@
           "Override for a FEXServer socket path. Only useful for chroots."
         ]
       },
+      "GuestTHP": {
+        "Type": "uint8",
+        "Default": "1",
+        "AffectsCodeGen": "false",
+        "TextDefault": "collapse",
+        "ArgumentHandler": "GuestTHPHandler",
+        "Desc": [
+          "Backs dense guest memory and JIT code with 2 MiB huge pages from a low priority helper thread.",
+          "\toff: Never collapse",
+          "\tcollapse: MADV_COLLAPSE nearly fully resident private anonymous 2 MiB extents (default)"
+        ]
+      },
+      "GuestTHPMaxMB": {
+        "Type": "uint32",
+        "Default": "2048",
+        "AffectsCodeGen": "false",
+        "Desc": [
+          "Upper bound in MiB on the memory the GuestTHP helper collapses into huge pages per process."
+        ]
+      },
       "NeedsSeccomp": {
         "Type": "bool",
         "Default": "false",

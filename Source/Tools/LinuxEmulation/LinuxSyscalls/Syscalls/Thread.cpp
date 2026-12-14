@@ -211,6 +211,10 @@ uint64_t HandleNewClone(FEX::HLE::ThreadStateObject* Thread, FEXCore::Context::C
     // Frame->Thread is /ONLY/ safe to access when CLONE_THREAD flag is not set
     // Unlock the mutexes on both sides of the fork
     FEX::HLE::_SyscallHandler->UnlockAfterFork(Frame->Thread, true);
+    if (!(flags & CLONE_VM)) {
+      // Only a child with its own address space may reset the huge page helper state.
+      FEX::HLE::_SyscallHandler->GuestTHP.OnForkChild();
+    }
 
     ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &CloneArgs->SignalMask, nullptr, sizeof(CloneArgs->SignalMask));
 
@@ -318,6 +322,7 @@ uint64_t ForkGuest(FEXCore::Core::InternalThreadState* Thread, FEXCore::Core::Cp
     auto ThreadObject = static_cast<FEX::HLE::ThreadStateObject*>(Thread->FrontendPtr);
     // Unlock the mutexes on both sides of the fork
     FEX::HLE::_SyscallHandler->UnlockAfterFork(Frame->Thread, IsChild);
+    FEX::HLE::_SyscallHandler->GuestTHP.OnForkChild();
 
     ::syscall(SYS_rt_sigprocmask, SIG_SETMASK, &Mask, nullptr, sizeof(Mask));
 
@@ -615,6 +620,7 @@ void RegisterThread(FEX::HLE::SyscallHandler* Handler) {
 
     // Save telemetry if we're exiting.
     FEX::HLE::_SyscallHandler->GetSignalDelegator()->SaveTelemetry();
+    FEX::HLE::_SyscallHandler->GuestTHP.LogSummary();
     FEX::HLE::_SyscallHandler->TM.CleanupForExit();
     FEX::HLE::SigTrace::CleanupForExit();
 

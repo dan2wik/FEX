@@ -10,6 +10,7 @@ add_library(LinuxEmulation STATIC
   LinuxSyscalls/EmulatedFiles/EmulatedFiles.cpp
   LinuxSyscalls/FaultSafeUserMemAccess.cpp
   LinuxSyscalls/FileManagement.cpp
+  LinuxSyscalls/GuestTHP.cpp
   LinuxSyscalls/PtraceEmu.cpp
   LinuxSyscalls/SamplingProfiler.cpp
   LinuxSyscalls/SignalTrace.cpp

@@ -28,6 +28,12 @@ namespace Handler {
     }
     return "0";
   }
+  static inline std::optional<fextl::string> GuestTHPHandler(std::string_view Value) {
+    if (Value == "off" || Value == "0") {
+      return "0";
+    }
+    return "1";
+  }
 } // namespace Handler
 
 enum ConfigOption {

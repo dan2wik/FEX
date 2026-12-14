@@ -11,6 +11,7 @@ $end_info$
 #include "Common/Linux/LinuxVersion.h"
 #include "Common/VolatileMetadata.h"
 #include "LinuxSyscalls/FileManagement.h"
+#include "LinuxSyscalls/GuestTHP.h"
 #include "LinuxSyscalls/LinuxAllocator.h"
 #include "LinuxSyscalls/ThreadManager.h"
 #include "LinuxSyscalls/Seccomp/SeccompEmulator.h"
@@ -339,6 +340,9 @@ public:
   constexpr static size_t LDT_ENTRY_SIZE = sizeof(FEXCore::Core::CPUState::gdt_segment);
 
   VMATracking::VMATracking VMATracking;
+
+  // Collapses dense guest memory and JIT code into huge pages from a helper thread.
+  GuestTHPPromoter GuestTHP;
 
   const uint64_t CodeCacheConfigId = 0; // TODO: Make unique to active configuration
 
