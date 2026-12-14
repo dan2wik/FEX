@@ -194,10 +194,9 @@ DEF_OP(ExitFunction) {
     // L1 Cache
     ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
 
-    // Calculate (tmp1 + (((ripreg ^ (ripreg >> 4)) & L1_ENTRIES_MASK) << 4)) for the address
-    // L1Mask is pre-shifted.
-    eor(ARMEmitter::Size::i64Bit, TMP3, RipReg, RipReg, ARMEmitter::ShiftType::LSR, LookupCache::L1_HASH_SHIFT);
-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+    // Calculate tmp1 + ((ripreg ^ (ripreg << 4)) & L1Mask), L1Mask is pre-shifted so this is the slot offset.
+    eor(ARMEmitter::Size::i64Bit, TMP3, RipReg, RipReg, ARMEmitter::ShiftType::LSL, LookupCache::L1_FOLD_SHIFT);
+    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3);
     add(TMP1, TMP1, TMP2);
 
     ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);

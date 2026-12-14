@@ -174,8 +174,10 @@ public:
     uintptr_t GuestCode;
   };
 
-  // The L1 index is (Address ^ (Address >> L1_HASH_SHIFT)), so 16-byte aligned targets still use every slot.
-  constexpr static uint32_t L1_HASH_SHIFT = 4;
+  // The L1 index is ((Address ^ (Address << L1_FOLD_SHIFT)) >> 4) & mask, so 16-byte aligned targets use every slot.
+  constexpr static uint32_t L1_FOLD_SHIFT = 4;
+  // Emitted lookups do the >> 4 for free by ANDing the fold with the mask pre-shifted by the entry size.
+  static_assert(sizeof(LookupCacheEntry) == 16, "The emitted L1 index relies on 16-byte entries");
 
   LookupCache(FEXCore::Context::ContextImpl* CTX);
   ~LookupCache();
@@ -407,9 +409,9 @@ public:
   }
 
 private:
-  // Hashes a guest address to an L1 slot, the JIT and dispatcher lookups must compute the same index.
+  // Must match the EOR and AND emitted in JIT/BranchOps.cpp and Dispatcher/Dispatcher.cpp.
   uint64_t L1Index(uint64_t Address) const {
-    return (Address ^ (Address >> L1_HASH_SHIFT)) & L1PointerMask;
+    return ((Address ^ (Address << L1_FOLD_SHIFT)) >> 4) & L1PointerMask;
   }
 
   void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
