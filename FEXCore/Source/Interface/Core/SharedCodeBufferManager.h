@@ -14,6 +14,7 @@ $end_info$
 
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
 namespace FEXCore {
 struct GuestToHostMap;
@@ -68,10 +69,10 @@ struct CodeBuffer {
 
   // Returns the total number of bytes available for storing code
   size_t UsableSize() const {
-    return AllocatedSize - FEXCore::Utils::FEX_PAGE_SIZE;
+    return UsableBytes;
   }
 
-  // Returns the full size of the buffer, including the guard page.
+  // Returns the requested size of the buffer, which is used to size the next buffer.
   size_t TotalAllocationSize() const {
     return AllocatedSize;
   }
@@ -94,11 +95,22 @@ struct CodeBuffer {
 private:
   uint8_t* Ptr;
   uint8_t* CodeBufferEnd;
-  size_t AllocatedSize; // including guard page; see UsableSize()
+  size_t AllocatedSize; // requested size; see UsableSize()
+  size_t UsableBytes;
+  size_t MappedBytes; // usable bytes plus the guard page
 
   // Code buffer allocation information.
   std::atomic<uint8_t*> CodeBufferOffset {};
 };
+
+// Maps Size bytes plus a trailing PROT_NONE guard page at a 2 MiB aligned base, so every 2 MiB extent can be a huge page.
+void* AllocateHugeAlignedCode(size_t Size, int Prot);
+void FreeHugeAlignedCode(void* Ptr, size_t Size);
+
+// Lock-free list of live code ranges, read by the frontend's huge page helper.
+void RegisterCodeRange(uintptr_t Base, size_t Size);
+void UnregisterCodeRange(uintptr_t Base);
+size_t GetCodeRanges(std::pair<uintptr_t, size_t>* Ranges, size_t MaxRanges);
 
 /**
  * A manager that coordinates access to the CodeBuffer used for compiling new code across threads.

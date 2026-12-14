@@ -195,6 +195,9 @@ public:
 
 #ifndef _WIN32
   void LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) override;
+  size_t GetCodeBufferRanges(std::pair<uintptr_t, size_t>* Ranges, size_t MaxRanges) override {
+    return CPU::GetCodeRanges(Ranges, MaxRanges);
+  }
   void UnlockAfterFork(FEXCore::Core::InternalThreadState* Thread, bool Child) override;
 #endif
   void SetSignalDelegator(FEXCore::SignalDelegator* SignalDelegation) override;

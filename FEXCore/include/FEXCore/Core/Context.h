@@ -2,6 +2,7 @@
 #pragma once
 #include <functional>
 #include <stdint.h>
+#include <utility>
 
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Core/CodeCache.h>
@@ -125,6 +126,10 @@ public:
   FEX_DEFAULT_VISIBILITY virtual void LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {}
   FEX_DEFAULT_VISIBILITY virtual void UnlockAfterFork(FEXCore::Core::InternalThreadState* Thread, bool Child) {}
 #endif
+  // Copies the live JIT code ranges (base, size) into Ranges and returns how many were written.
+  FEX_DEFAULT_VISIBILITY virtual size_t GetCodeBufferRanges(std::pair<uintptr_t, size_t>* Ranges, size_t MaxRanges) {
+    return 0;
+  }
   FEX_DEFAULT_VISIBILITY virtual void SetSignalDelegator(FEXCore::SignalDelegator* SignalDelegation) = 0;
   FEX_DEFAULT_VISIBILITY virtual void SetSyscallHandler(FEXCore::HLE::SyscallHandler* Handler) = 0;
   FEX_DEFAULT_VISIBILITY virtual void SetThunkHandler(FEXCore::ThunkHandler* Handler) = 0;

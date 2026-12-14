@@ -14,6 +14,7 @@
 #include <Interface/Core/JIT/Relocations.h>
 #include <Interface/Core/LookupCache.h>
 #include <Interface/Core/OpcodeDispatcher.h>
+#include <Interface/Core/SharedCodeBufferManager.h>
 #include <Interface/IR/PassManager.h>
 
 #include <FEXCore/Core/Thunks.h>
@@ -49,7 +50,7 @@ MappedCodeCacheFile::~MappedCodeCacheFile() {
 
 #ifndef _WIN32
   if (!CodeBuffer.empty()) {
-    FEXCore::Allocator::munmap(CodeBuffer.data(), CodeBuffer.size_bytes());
+    CPU::FreeHugeAlignedCode(CodeBuffer.data(), CodeBuffer.size_bytes());
   }
 #elif defined(_M_ARM64EC)
   if (!CodeBuffer.empty()) {
@@ -60,12 +61,14 @@ MappedCodeCacheFile::~MappedCodeCacheFile() {
 
 void AbstractCodeCache::RegisterMappedCodeBuffer(MappedCodeCacheFile& Code) {
   MappedCodeBuffers.push_back(Code.CodeBuffer);
+  CPU::RegisterCodeRange(reinterpret_cast<uintptr_t>(Code.CodeBuffer.data()), Code.CodeBuffer.size_bytes());
   // Unregister on destruction of Code
   Code.CacheManager = this;
 }
 
 void AbstractCodeCache::UnregisterMappedCodeBuffer(MappedCodeCacheFile& Code) {
   std::erase_if(MappedCodeBuffers, [&](const auto& Elem) { return Elem.data() == Code.CodeBuffer.data(); });
+  CPU::UnregisterCodeRange(reinterpret_cast<uintptr_t>(Code.CodeBuffer.data()));
 }
 
 bool AbstractCodeCache::IsAddressInMappedCodeBuffer(uintptr_t Address) const {
@@ -703,11 +706,13 @@ CodeCache::LoadCache(std::span<std::byte> CacheFile, const ExecutableFileInfo& F
   // Allocate target memory for post-relocation code. This is PROT_NONE until
   // the first execution, so that contents can be lazily populated in a
   // frontend-provided segfault handler.
-  void* CodeBufferAllocation = Allocator::mmap(nullptr, header.CodeBufferSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (CodeBufferAllocation == MAP_FAILED) {
+  // The reservation is 2 MiB aligned so finalized code can be collapsed into huge pages.
+  void* CodeBufferAllocation = CPU::AllocateHugeAlignedCode(header.CodeBufferSize, PROT_NONE);
+  if (!CodeBufferAllocation) {
     LogMan::Msg::EFmt("Failed to reserve target memory for code cache");
     return nullptr;
   }
+  FEXCore::Allocator::VirtualTHPControl(CodeBufferAllocation, header.CodeBufferSize, FEXCore::Allocator::THPControl::Enable);
   auto CodeBuffer = std::span {static_cast<std::byte*>(CodeBufferAllocation), header.CodeBufferSize};
 #elif defined(_M_ARM64EC)
   // TODO: Implement lazy mapping on Windows
