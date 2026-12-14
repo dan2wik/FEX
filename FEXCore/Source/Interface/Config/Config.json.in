@@ -802,6 +802,22 @@
           "Upper bound in MiB on the memory the GuestTHP helper collapses into huge pages per process."
         ]
       },
+      "GuestTHPPeriodMs": {
+        "Type": "uint32",
+        "Default": "500",
+        "AffectsCodeGen": "false",
+        "Desc": [
+          "Milliseconds between two scans of the GuestTHP helper."
+        ]
+      },
+      "GuestTHPBudget": {
+        "Type": "uint32",
+        "Default": "8",
+        "AffectsCodeGen": "false",
+        "Desc": [
+          "Maximum number of 2 MiB collapses the GuestTHP helper does per scan."
+        ]
+      },
       "NeedsSeccomp": {
         "Type": "bool",
         "Default": "false",

@@ -73,10 +73,14 @@ namespace {
 void GuestTHPPromoter::Init(FEXCore::Context::Context* CTX, VMATracking::VMATracking* VMATracking) {
   FEX_CONFIG_OPT(GuestTHP, GUESTTHP);
   FEX_CONFIG_OPT(GuestTHPMaxMB, GUESTTHPMAXMB);
+  FEX_CONFIG_OPT(GuestTHPPeriodMs, GUESTTHPPERIODMS);
+  FEX_CONFIG_OPT(GuestTHPBudget, GUESTTHPBUDGET);
   this->CTX = CTX;
   this->VMATracking = VMATracking;
-  Enabled = GuestTHP() != 0;
+  Enabled = GuestTHP() != 0 && GuestTHPBudget() != 0;
   MaxBytes = static_cast<uint64_t>(GuestTHPMaxMB()) << 20;
+  PeriodMs = std::max<uint32_t>(GuestTHPPeriodMs(), 10);
+  BudgetPerPeriod = GuestTHPBudget();
   StartPending.store(Enabled);
 }
 
