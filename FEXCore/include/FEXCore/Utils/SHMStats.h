@@ -81,7 +81,7 @@ struct ThreadStats {
   uint64_t AccumulatedInvalidationTime;
   uint64_t AccumulatedCallRetFlushCount;
 
-  // Code buffer and lookup diagnostics. Counters are per thread; the two gauges hold the latest value.
+  // Code buffer and lookup diagnostics, per thread, where the two gauges hold the latest value.
   // Lookup calls by caller: CompileBlock entry, block linker, and the race re-check inside a compile.
   uint64_t AccumulatedDispatchMissCount;
   uint64_t AccumulatedLinkLookupCount;

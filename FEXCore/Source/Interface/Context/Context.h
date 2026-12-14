@@ -521,8 +521,7 @@ private:
   std::mutex CodeBufferListLock;
   fextl::vector<std::weak_ptr<CPU::CodeBuffer>> CodeBufferList;
 
-  // FEX_TRACKRECOMPILES=1: every guest entry ever compiled, kept across code buffer flushes.
-  // Only used inside the CodeInvalidationMutex shared section of CompileBlock, which defers signals and excludes fork.
+  // With FEX_TRACKRECOMPILES=1, every guest entry ever compiled, used only inside CompileBlock's signal-deferring shared section.
   bool TrackRecompiles {};
   std::mutex CompiledRIPsLock;
   fextl::robin_set<uint64_t> CompiledRIPs;
