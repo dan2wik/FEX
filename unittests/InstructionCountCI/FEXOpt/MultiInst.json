@@ -13,7 +13,7 @@
       "RPRES",
       "AFP"
     ],
-    "BinaryCacheVersion": 33077
+    "BinaryCacheVersion": 33845
   },
   "Comment": [
     "These are instruction combinations that could be more optimal if FEX optimized for them"
