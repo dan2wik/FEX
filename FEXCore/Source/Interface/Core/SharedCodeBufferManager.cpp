@@ -7,6 +7,9 @@
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
 
+#include <algorithm>
+#include <cstdlib>
+
 #ifndef _WIN32
 #include <FEXCore/Utils/PrctlUtils.h>
 #endif
@@ -137,6 +140,22 @@ SharedCodeBufferManager::SharedCodeBufferManager() {
   // `perf top` prefers VMA names over the JIT symbols file for some reason.
   // Breaks memory tracking when naming is enabled, but it's a debug feature so it isn't expected to be enabled by default.
   NameJITBuffers = !(GlobalJITNaming || LibraryJITNaming || BlockJITNaming);
+
+  // Test settings: a smaller maximum buffer in MiB, a delay after a full buffer, and allocation logging.
+  MaxSize = MAX_CODE_SIZE;
+  if (const char* Env = getenv("FEX_CODEBUFFERMAXMB")) {
+    const size_t MiB = strtoull(Env, nullptr, 0);
+    if (MiB) {
+      MaxSize = std::clamp<size_t>(AlignDown(MiB, 2) * 1024 * 1024, HUGE_PAGE_SIZE, MAX_CODE_SIZE);
+    }
+  }
+  InitialSize = std::min(INITIAL_CODE_SIZE, MaxSize);
+  if (const char* Env = getenv("FEX_CODEBUFFERFULLDELAYUS")) {
+    FullDelayUs = strtoul(Env, nullptr, 0);
+  }
+  if (const char* Env = getenv("FEX_CODEBUFFERLOG")) {
+    LogCodeBuffers = Env[0] == '1';
+  }
 }
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size) {
@@ -163,6 +182,10 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size) 
 #endif
 
   auto Buffer = fextl::make_shared<CodeBuffer>(Size, NameJITBuffers);
+  Buffer->Generation = AllocationCount.fetch_add(1) + 1;
+  if (LogCodeBuffers) {
+    LogMan::Msg::IFmt("CodeBuffer alloc gen={} size={}KiB", Buffer->Generation, Size / 1024);
+  }
 
   Latest = Buffer;
 
@@ -173,7 +196,7 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size) 
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
   if (!Latest) {
-    AllocateNew(INITIAL_CODE_SIZE);
+    AllocateNew(InitialSize);
   }
   return Latest;
 }
@@ -185,11 +208,11 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer() {
   }
 
   auto NewCodeBufferSize = GetLatest()->TotalAllocationSize();
-  NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MAX_CODE_SIZE);
+  NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MaxSize);
   return AllocateNew(NewCodeBufferSize);
 }
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartMaximalCodeBuffer() {
-  return AllocateNew(MAX_CODE_SIZE);
+  return AllocateNew(MaxSize);
 }
 } // namespace FEXCore::CPU

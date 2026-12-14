@@ -24,6 +24,9 @@ namespace FEXCore::CPU {
 struct CodeBuffer {
   fextl::unique_ptr<GuestToHostMap> LookupCache;
 
+  // Allocation order of this buffer in the process, starting at 1.
+  uint64_t Generation {};
+
   CodeBuffer(size_t Size, bool ShouldBeNamed);
   CodeBuffer(const CodeBuffer&) = delete;
   CodeBuffer& operator=(const CodeBuffer&) = delete;
@@ -145,11 +148,32 @@ public:
 
   virtual void OnCodeBufferAllocated(const std::shared_ptr<CodeBuffer>&) {};
 
+  // Largest buffer size; a unit bigger than this can never be placed.
+  size_t GetMaxCodeBufferSize() const {
+    return MaxSize;
+  }
+
+  // Test delay in microseconds after a thread finds its buffer full, from FEX_CODEBUFFERFULLDELAYUS.
+  uint32_t GetFullDelayUs() const {
+    return FullDelayUs;
+  }
+
+  // True when FEX_CODEBUFFERLOG asks for a log line per buffer allocation and per full buffer.
+  bool ShouldLogCodeBuffers() const {
+    return LogCodeBuffers;
+  }
+
 private:
   fextl::shared_ptr<CodeBuffer> Latest;
 
   fextl::shared_ptr<CodeBuffer> AllocateNew(size_t Size);
 
   bool NameJITBuffers {true};
+
+  size_t InitialSize;
+  size_t MaxSize;
+  uint32_t FullDelayUs {};
+  bool LogCodeBuffers {};
+  std::atomic<uint64_t> AllocationCount {};
 };
 } // namespace FEXCore::CPU

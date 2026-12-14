@@ -665,6 +665,9 @@ void Arm64JITCore::ClearCache() {
 
   auto CodeBuffer = AcquireNewSharedCodeBuffer();
   ThreadState->LookupCache->ChangeGuestToHostMapping(*PrevCodeBuffer, *CodeBuffer->LookupCache, lk);
+  if (SharedCodeBuffers.ShouldLogCodeBuffers()) {
+    LogMan::Msg::IFmt("CodeBuffer full tid={} gen={} -> gen={}", FHU::Syscalls::gettid(), PrevCodeBuffer->Generation, CodeBuffer->Generation);
+  }
 }
 
 Arm64JITCore::~Arm64JITCore() {}
@@ -819,11 +822,20 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
     ThreadState->LookupCache->ChangeGuestToHostMapping(*Prev, *CurrentCodeBuffer->LookupCache, lk);
   }
 
+  // A unit that does not fit an empty buffer of the largest size would retry for ever.
+  if (AlignUp(Size, 16) + AlignUp(ColdSize, 16) > SharedCodeBuffers.GetMaxCodeBufferSize()) {
+    ERROR_AND_DIE_FMT("Code unit of {} bytes does not fit a {} byte code buffer", Size + ColdSize, SharedCodeBuffers.GetMaxCodeBufferSize());
+  }
+
   // Attempt to allocate a buffer from the SharedCodeBuffers.
   while (AllocatedInfo.BufferAllocationOffset == nullptr) {
     AllocatedInfo = CurrentCodeBuffer->AtomicAllocateBuffer(Size, ColdSize);
 
     if (AllocatedInfo.BufferAllocationOffset == nullptr) {
+      if (const auto DelayUs = SharedCodeBuffers.GetFullDelayUs()) {
+        // Test hook that widens the window in which several threads see the same full buffer.
+        usleep(DelayUs);
+      }
       // If it didn't fit then clear the buffer and try again.
       // This has the possibility of migrating the SharedCodeBuffer. See above in `Arm64JITCore::ClearCache()`
       CTX->ClearCodeCache(ThreadState);
