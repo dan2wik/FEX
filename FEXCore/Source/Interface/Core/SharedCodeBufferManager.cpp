@@ -27,7 +27,7 @@ static constexpr size_t HUGE_PAGE_SIZE = 2 * 1024 * 1024;
 void* AllocateHugeAlignedCode(size_t Size, int Prot) {
   // Over-allocate by one huge page and trim both ends to get an aligned base.
   const size_t Reserve = Size + HUGE_PAGE_SIZE;
-  auto Raw = FEXCore::Allocator::mmap(nullptr, Reserve, Prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  auto Raw = FEXCore::Allocator::mmap(nullptr, Reserve, Prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (Raw == MAP_FAILED || reinterpret_cast<intptr_t>(Raw) < 0) {
     return nullptr;
   }

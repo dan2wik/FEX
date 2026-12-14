@@ -359,7 +359,8 @@ void ContextImpl::SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState
 }
 
 bool ContextImpl::InitCore() {
-  if (CodeCache.IsGeneratingCache || FEXCore::Config::Get_ENABLECODECACHINGWIP()) {
+  // With the disk cache on, start at the maximum size so the 16, 32 and 64 MiB steps do not flush; pages are only used when touched.
+  if (CodeCache.IsGeneratingCache || FEXCore::Config::Get_ENABLECODECACHINGWIP() || FEXCore::Config::Get_DISKCACHE()) {
     // Start with a larger code buffer to avoid resizes that would discard code
     StartMaximalCodeBuffer(nullptr);
   }
