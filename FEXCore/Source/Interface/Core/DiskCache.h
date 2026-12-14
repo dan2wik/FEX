@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+
+#include <array>
+#include <atomic>
 #include "Interface/Core/JIT/Relocations.h"
 #include "Interface/Core/Frontend.h"
 #include "Interface/Core/CPUBackend.h"
@@ -211,12 +214,24 @@ namespace DiskCache {
       return Validation;
     }
 
+    // Causes for a compiled unit not being stored on disk.
+    enum class StoreDrop : uint32_t { NotDecoded, BucketFull, FileFull, WriteFailed, Count };
+
+    // Number of units not stored on disk for one cause since start.
+    uint64_t GetStoreDropCount(StoreDrop Cause) const {
+      return StoreDrops[static_cast<uint32_t>(Cause)].load(std::memory_order_relaxed);
+    }
+
 #ifndef _WIN32
     void LockBeforeFork(FEXCore::Core::InternalThreadState* Thread);
     void UnlockAfterFork(FEXCore::Core::InternalThreadState* Thread, bool Child);
 #endif
 
   private:
+    // Counts a unit that was not stored and logs the first one of each cause.
+    void NoteStoreDrop(StoreDrop Cause);
+    std::array<std::atomic<uint64_t>, static_cast<uint32_t>(StoreDrop::Count)> StoreDrops {};
+
     bool OpenCacheDB(const fextl::string& CacheDBName, bool ReadOnly);
     uint64_t MakeLookupKey(Core::InternalThreadState* Thread, const uint64_t ModuleOffset, bool Writable, bool MonoBackpatcher);
     IndexEntry* LookupLocked(const uint64_t LookupKey, const XXH128_hash_t& GuestHash, const uint64_t GuestFootprint);
