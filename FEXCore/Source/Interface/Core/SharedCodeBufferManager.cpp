@@ -16,24 +16,103 @@ static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 16;
 // We don't want to move above 128MB atm because that means we will have to encode longer jumps
 static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 128;
 
+static constexpr size_t HUGE_PAGE_SIZE = 2 * 1024 * 1024;
+
+#ifndef _WIN32
+void* AllocateHugeAlignedCode(size_t Size, int Prot) {
+  // Over-allocate by one huge page and trim both ends to get an aligned base.
+  const size_t Reserve = Size + HUGE_PAGE_SIZE;
+  auto Raw = FEXCore::Allocator::mmap(nullptr, Reserve, Prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (Raw == MAP_FAILED || reinterpret_cast<intptr_t>(Raw) < 0) {
+    return nullptr;
+  }
+  const uintptr_t RawBase = reinterpret_cast<uintptr_t>(Raw);
+  const uintptr_t Base = AlignUp(RawBase, HUGE_PAGE_SIZE);
+  const uintptr_t End = Base + Size + FEXCore::Utils::FEX_PAGE_SIZE;
+  if (Base > RawBase) {
+    FEXCore::Allocator::munmap(Raw, Base - RawBase);
+  }
+  if (RawBase + Reserve > End) {
+    FEXCore::Allocator::munmap(reinterpret_cast<void*>(End), RawBase + Reserve - End);
+  }
+  return reinterpret_cast<void*>(Base);
+}
+
+void FreeHugeAlignedCode(void* Ptr, size_t Size) {
+  FEXCore::Allocator::munmap(Ptr, Size + FEXCore::Utils::FEX_PAGE_SIZE);
+}
+#endif
+
+namespace {
+  struct CodeRangeSlot {
+    std::atomic<uintptr_t> Base;
+    std::atomic<size_t> Size;
+  };
+  constexpr size_t MAX_CODE_RANGES = 32;
+  CodeRangeSlot CodeRangeSlots[MAX_CODE_RANGES];
+} // namespace
+
+void RegisterCodeRange(uintptr_t Base, size_t Size) {
+  for (auto& Slot : CodeRangeSlots) {
+    uintptr_t Expected = 0;
+    if (Slot.Base.compare_exchange_strong(Expected, Base)) {
+      Slot.Size.store(Size);
+      return;
+    }
+  }
+}
+
+void UnregisterCodeRange(uintptr_t Base) {
+  for (auto& Slot : CodeRangeSlots) {
+    if (Slot.Base.load() == Base) {
+      Slot.Size.store(0);
+      Slot.Base.store(0);
+      return;
+    }
+  }
+}
+
+size_t GetCodeRanges(std::pair<uintptr_t, size_t>* Ranges, size_t MaxRanges) {
+  size_t Count = 0;
+  for (auto& Slot : CodeRangeSlots) {
+    const auto Base = Slot.Base.load();
+    const auto Size = Slot.Size.load();
+    if (Base && Size && Count < MaxRanges) {
+      Ranges[Count++] = {Base, Size};
+    }
+  }
+  return Count;
+}
+
 CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
   : AllocatedSize(Size) {
+#ifndef _WIN32
+  // All of Size is usable and the guard page sits after it, so a 16 MiB buffer has 8 full huge page extents.
+  UsableBytes = Size;
+  MappedBytes = Size + FEXCore::Utils::FEX_PAGE_SIZE;
+  Ptr = static_cast<uint8_t*>(AllocateHugeAlignedCode(Size, PROT_READ | PROT_WRITE | PROT_EXEC));
+#else
+  UsableBytes = Size - FEXCore::Utils::FEX_PAGE_SIZE;
+  MappedBytes = Size;
   Ptr = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAlloc(Size, true));
+#endif
   LOGMAN_THROW_A_FMT(!!Ptr, "Couldn't allocate code buffer");
 
-  // Protect the last page of the allocated buffer to trigger SIGSEGV on write access
-  uintptr_t LastPageAddr = AlignDown(reinterpret_cast<uintptr_t>(Ptr) + Size - 1, FEXCore::Utils::FEX_PAGE_SIZE);
+  // Protect the page after the usable range to trigger SIGSEGV on write access
+  uintptr_t LastPageAddr = reinterpret_cast<uintptr_t>(Ptr) + UsableBytes;
   if (!FEXCore::Allocator::VirtualProtect(reinterpret_cast<void*>(LastPageAddr), FEXCore::Utils::FEX_PAGE_SIZE,
                                           FEXCore::Allocator::ProtectOptions::None)) {
     LogMan::Msg::EFmt("Failed to mprotect last page of code buffer.");
   }
 
   if (ShouldBeNamed) {
-    FEXCore::Allocator::VirtualName("FEXMemJIT", Ptr, Size);
+    FEXCore::Allocator::VirtualName("FEXMemJIT", Ptr, UsableBytes);
   }
 
   // Huge-pages reduce the amount of iTLB misses dramatically when it works.
-  FEXCore::Allocator::VirtualTHPControl(Ptr, Size, FEXCore::Allocator::THPControl::Enable);
+  FEXCore::Allocator::VirtualTHPControl(Ptr, UsableBytes, FEXCore::Allocator::THPControl::Enable);
+
+  RegisterCodeRange(reinterpret_cast<uintptr_t>(Ptr), UsableBytes);
 
   LookupCache = fextl::make_unique<GuestToHostMap>();
 
@@ -42,7 +121,8 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
 }
 
 CodeBuffer::~CodeBuffer() {
-  FEXCore::Allocator::VirtualFree(Ptr, AllocatedSize);
+  UnregisterCodeRange(reinterpret_cast<uintptr_t>(Ptr));
+  FEXCore::Allocator::VirtualFree(Ptr, MappedBytes);
 }
 
 SharedCodeBufferManager::SharedCodeBufferManager() {
