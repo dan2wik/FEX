@@ -564,6 +564,16 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
     return HostCode;
   }
 
+  // Only link inside one buffer, because two buffers can be adjacent mappings within branch range.
+  {
+    const auto& Buffer = *static_cast<Arm64JITCore*>(Thread->CPUBackend.get())->CurrentCodeBuffer;
+    const auto Base = reinterpret_cast<uintptr_t>(Buffer.GetBufferBase());
+    const auto End = Base + Buffer.UsableSize();
+    if (CallerAddress < Base || CallerAddress >= End || HostCode < Base || HostCode >= End) {
+      return HostCode;
+    }
+  }
+
   uint32_t ExpectedKnownCallMarkerInst = 0;
   ARMEmitter::Emitter ExpectedKnownCallMarkerEmit(reinterpret_cast<uint8_t*>(&ExpectedKnownCallMarkerInst), 4);
   ExpectedKnownCallMarkerEmit.adr(TMP1, 0xC);
@@ -573,6 +583,15 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
 
   // Lock here is necessary to prevent simultaneous linking and delinking
   auto lk = Thread->LookupCache->AcquireWriteLock();
+
+  // The invalidation mutex was dropped after the lookup, so the block may have been erased or replaced since.
+  {
+    const auto* Entry = Thread->LookupCache->Shared->FindBlock(GuestRip, lk);
+    if (!Entry || Entry->HostCode != HostCode) {
+      Frame->State.rip = GuestRip;
+      return Frame->Pointers.DispatcherLoopTop;
+    }
+  }
 
   // For non-calls, this would extend into the block's code, however that's fine as an out-of-range adr would never
   // be generated avoiding any false positives.

@@ -113,6 +113,14 @@ struct GuestToHostMap {
     return &HostCode->second;
   }
 
+  const BlockEntry* FindBlock(uint64_t Address, const LookupCacheWriteLockToken&) {
+    auto HostCode = BlockList.find(Address);
+    if (HostCode == BlockList.end()) {
+      return nullptr;
+    }
+    return &HostCode->second;
+  }
+
   bool Erase(uint64_t Address, const LookupCacheWriteLockToken&) {
     // Sever any links to this block
     auto lower = BlockLinks->lower_bound({Address, nullptr});
