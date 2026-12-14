@@ -847,6 +847,11 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
     ERROR_AND_DIE_FMT("Code unit of {} bytes does not fit a {} byte code buffer", Size + ColdSize, SharedCodeBuffers.GetMaxCodeBufferSize());
   }
 
+  // Test hook that starts a new buffer every Nth placement, as if the buffer were full.
+  if (const auto N = SharedCodeBuffers.GetForceFlushEveryN(); N && ++ForcedFlushPlacements % N == 0) {
+    CTX->ClearCodeCache(ThreadState);
+  }
+
   // Attempt to allocate a buffer from the SharedCodeBuffers.
   while (AllocatedInfo.BufferAllocationOffset == nullptr) {
     AllocatedInfo = CurrentCodeBuffer->AtomicAllocateBuffer(Size, ColdSize);

@@ -189,6 +189,11 @@ public:
     return LogCodeBuffers;
   }
 
+  // Test setting FEX_CODEBUFFERFORCEFLUSHEVERYN: every Nth placement of a thread starts a new buffer, 0 = off.
+  uint32_t GetForceFlushEveryN() const {
+    return ForceFlushEveryN;
+  }
+
 private:
   // Guards Latest; lock order is lookup cache map lock, then this lock.
   FEXCore::ForkableUniqueMutex LatestMutex;
@@ -203,6 +208,7 @@ private:
   size_t InitialSize;
   size_t MaxSize;
   uint32_t FullDelayUs {};
+  uint32_t ForceFlushEveryN {};
   bool LogCodeBuffers {};
   std::atomic<uint64_t> AllocationCount {};
 };

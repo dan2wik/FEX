@@ -659,6 +659,9 @@ private:
 
   void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF);
 
+  // Placement count for the FEX_CODEBUFFERFORCEFLUSHEVERYN test hook.
+  uint64_t ForcedFlushPlacements {};
+
   [[nodiscard]] CodeBuffer::CodeBufferAllocation AllocateCodeBufferInSharedCache(size_t Size, size_t ColdSize);
   // Copies a block in its contiguous layout into the code buffer, moving its tail and RIP entries to the cold end.
   [[nodiscard]] CPUBackend::CompiledCode PlaceBlockInCodeBuffer(const uint8_t* Block, size_t Size);

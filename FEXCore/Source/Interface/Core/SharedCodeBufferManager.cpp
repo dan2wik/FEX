@@ -153,6 +153,9 @@ SharedCodeBufferManager::SharedCodeBufferManager() {
   if (const char* Env = getenv("FEX_CODEBUFFERFULLDELAYUS")) {
     FullDelayUs = strtoul(Env, nullptr, 0);
   }
+  if (const char* Env = getenv("FEX_CODEBUFFERFORCEFLUSHEVERYN")) {
+    ForceFlushEveryN = strtoul(Env, nullptr, 0);
+  }
   if (const char* Env = getenv("FEX_CODEBUFFERLOG")) {
     LogCodeBuffers = Env[0] == '1';
   }
