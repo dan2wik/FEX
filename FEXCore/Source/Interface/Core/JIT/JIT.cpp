@@ -838,17 +838,12 @@ CPUBackend::CompiledCode Arm64JITCore::PlaceBlockInCodeBuffer(const uint8_t* Blo
   LOGMAN_THROW_A_FMT(Size % 16 == 0, "Needs to be 16B aligned!");
   const uint32_t TailOffset = reinterpret_cast<const JITCodeHeader*>(Block)->OffsetToBlockTail;
   LOGMAN_THROW_A_FMT(TailOffset < Size && (TailOffset % alignof(JITCodeTail)) == 0, "Bad block tail offset");
-  const uint32_t OffsetToThunks = reinterpret_cast<const JITCodeTail*>(Block + TailOffset)->OffsetToThunks;
-  LOGMAN_THROW_A_FMT(OffsetToThunks <= TailOffset && (OffsetToThunks % ExitThunkSize) == 0 && OffsetToThunks != ExitThunkSize,
-                     "Bad exit thunk offset");
-  const uint32_t ColdOffset = TailOffset - OffsetToThunks;
-  const size_t NumThunks = OffsetToThunks ? OffsetToThunks / ExitThunkSize - 1 : 0;
 
-  // The AOT code cache saves and validates the code buffer as one range, so it needs the contiguous layout.
+  // The AOT code cache saves and validates the code buffer as one range, so it needs the tail next to the code.
   auto& AOTCache = CTX->GetCodeCache();
   const bool Split = !AOTCache.IsGeneratingCache && !AOTCache.EnableCodeCaching() && !AOTCache.EnableCodeCacheValidation();
-  const size_t HotSize = Split ? AlignUp(ColdOffset, 16) : Size;
-  const size_t ColdSize = Split ? Size - ColdOffset : 0;
+  const size_t HotSize = Split ? AlignUp(TailOffset, 16) : Size;
+  const size_t ColdSize = Split ? Size - TailOffset : 0;
 
   auto AllocatedInfo = AllocateCodeBufferInSharedCache(HotSize, ColdSize);
   // NOTE: 16-byte alignment of the new cursor offset must be preserved for block linking records
@@ -859,35 +854,18 @@ CPUBackend::CompiledCode Arm64JITCore::PlaceBlockInCodeBuffer(const uint8_t* Blo
   Result.BlockBegin = AllocatedInfo.BufferAllocationOffset;
   Result.Size = Size;
   Result.HostCodeOffset = Result.BlockBegin - CurrentCodeBuffer->GetBufferBase();
-  Result.ColdOffset = Split ? ColdOffset : TailOffset;
+  Result.ColdOffset = TailOffset;
 
-  if (!Split) {
+  if (Split) {
+    memcpy(Result.BlockBegin, Block, TailOffset);
+    memcpy(AllocatedInfo.ColdAllocationOffset, Block + TailOffset, ColdSize);
+    Result.ColdBegin = AllocatedInfo.ColdAllocationOffset;
+    // The cold end is always above the hot end of the same buffer, and the buffer is smaller than 4GiB.
+    reinterpret_cast<JITCodeHeader*>(Result.BlockBegin)->OffsetToBlockTail = static_cast<uint32_t>(Result.ColdBegin - Result.BlockBegin);
+  } else {
     memcpy(Result.BlockBegin, Block, Size);
-    return Result;
   }
 
-  uint8_t* Hot = Result.BlockBegin;
-  uint8_t* Cold = AllocatedInfo.ColdAllocationOffset;
-  memcpy(Hot, Block, ColdOffset);
-  memcpy(Cold, Block + ColdOffset, ColdSize);
-  Result.ColdBegin = Cold;
-  // The cold end is always above the hot end of the same buffer, and the buffer is smaller than 4GiB.
-  reinterpret_cast<JITCodeHeader*>(Hot)->OffsetToBlockTail = static_cast<uint32_t>(Cold + OffsetToThunks - Hot);
-
-  // Point every thunk caller at the moved thunk, which a 128MiB code buffer keeps in branch range.
-  for (size_t i = 0; i < NumThunks; ++i) {
-    uint8_t* Thunk = Cold + i * ExitThunkSize;
-    int32_t CallerOffset;
-    memcpy(&CallerOffset, Thunk + 4, sizeof(CallerOffset));
-    const int64_t CallerPos = static_cast<int64_t>(ColdOffset + i * ExitThunkSize) + CallerOffset;
-    LOGMAN_THROW_A_FMT(CallerPos >= 0 && CallerPos < ColdOffset, "Exit thunk caller outside of the code");
-    uint8_t* Caller = Hot + CallerPos;
-    SetBranchTarget(Caller, Thunk);
-    const int32_t NewCallerOffset = static_cast<int32_t>(Caller - Thunk);
-    memcpy(Thunk + 4, &NewCallerOffset, sizeof(NewCallerOffset));
-  }
-
-  ClearICache(Cold, OffsetToThunks);
   return Result;
 }
 
@@ -1055,13 +1033,10 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   }
   PendingTargetLabel = nullptr;
 
-  // Exit thunks are cold, so they are moved to the cold end of the code buffer together with the tail.
-  uint8_t* ThunksBegin = nullptr;
   if (!PendingJumpThunks.empty()) {
     // Each thunk is `bl ExitLinkerVeneer; CallerOffset (4 bytes); GuestRIP (8 bytes)`, see ExitFunctionLinkData.
     // Align so that every GuestRIP literal is 8-byte aligned.
     Align(8);
-    ThunksBegin = GetCursorAddress<uint8_t*>();
 
     ARMEmitter::ForwardLabel l_ExitLinkerVeneer;
     for (auto& PendingJumpThunk : PendingJumpThunks) {
@@ -1092,7 +1067,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   }
 
   // CodeSize not including the header or tail data.
-  [[maybe_unused]] const uint64_t CodeOnlySize = GetCursorAddress<uint8_t*>() - CodeBegin;
+  const uint64_t CodeOnlySize = GetCursorAddress<uint8_t*>() - CodeBegin;
 
   // Add the JitCodeTail (written later)
   Align(alignof(JITCodeTail));
@@ -1103,7 +1078,6 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     .RIP = Entry,
     .GuestSize = Size,
     .SpinLockFutex = 0,
-    .OffsetToThunks = ThunksBegin ? static_cast<uint32_t>(JITBlockTailLocation - ThunksBegin) : 0,
     .SingleInst = SingleInst,
     ._Pad = {},
   };
@@ -1154,8 +1128,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   // Beginning of emission is guaranteed to be offset zero. So the code data size is just the current cursor offset.
   CodeData.Size = GetCursorOffset();
 
-  // Finalize and write block tail data, where Size only covers the code because the thunks and tail may be moved away from it.
-  JITBlockTail.Size = (ThunksBegin ? ThunksBegin : JITBlockTailLocation) - CodeData.BlockBegin;
+  // Finalize and write block tail data, where Size only covers the code because the tail may be moved away from it.
+  JITBlockTail.Size = JITBlockTailLocation - CodeData.BlockBegin;
   {
     memcpy(JITBlockTailLocation, &JITBlockTail, sizeof(JITBlockTail));
     SetCursorOffset(JITBlockTailLocation - CodeData.BlockBegin + offsetof(JITCodeTail, RIP));
@@ -1183,7 +1157,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
   TempCodeBufferAllocator.DelayedDisownBuffer();
 
-  ClearICache(CodeData.BlockBegin, CodeData.ColdOffset);
+  ClearICache(CodeBegin, CodeOnlySize);
 
 #ifdef VIXL_DISASSEMBLER
   if (Disassemble() & FEXCore::Config::Disassemble::STATS) {

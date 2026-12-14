@@ -154,21 +154,6 @@ uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* T
   auto [InlineHeader, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
 
   if (InlineHeader) {
-    // Exit thunks run after the guest branch completed, so the guest is at the branch target.
-    // The veneer after the thunks has no record of its own and is treated like the end of the code.
-    if (InlineTail->OffsetToThunks) {
-      const uint64_t ThunksBegin = reinterpret_cast<uint64_t>(InlineTail) - InlineTail->OffsetToThunks;
-      const uint64_t VeneerBegin = reinterpret_cast<uint64_t>(InlineTail) - CPU::CPUBackend::ExitThunkSize;
-      if (HostPC >= ThunksBegin && HostPC < VeneerBegin) {
-        const auto Thunk = ThunksBegin + (HostPC - ThunksBegin) / CPU::CPUBackend::ExitThunkSize * CPU::CPUBackend::ExitThunkSize;
-        uint64_t GuestRIP;
-        memcpy(&GuestRIP, reinterpret_cast<const void*>(Thunk + offsetof(ExitFunctionLinkData, GuestRIP) + 4), sizeof(GuestRIP));
-        return GuestRIP;
-      } else if (HostPC >= VeneerBegin && HostPC < reinterpret_cast<uint64_t>(InlineTail)) {
-        HostPC = BlockBegin + InlineTail->Size - 4;
-      }
-    }
-
     // Check if the host PC is currently within a code block.
     // If it is then RIP can be reconstructed from the beginning of the code block.
     // This is currently as close as FEX can get RIP reconstructions.

@@ -51,12 +51,6 @@ namespace CPU {
 
     virtual ~CPUBackend();
 
-    // Size of one exit thunk, and of the exit linker veneer that follows them, see ExitFunctionLinkData.
-    static constexpr size_t ExitThunkSize = 16;
-
-    // Changes the target of a b or bl instruction.
-    static void SetBranchTarget(uint8_t* Branch, const uint8_t* Target);
-
     struct CompiledCode {
       // Where this code block begins.
       uint8_t* BlockBegin;
@@ -65,9 +59,9 @@ namespace CPU {
       size_t Size;
       // Offset of BlockBegin from the start of the CodeBuffer it lives in
       uint64_t HostCodeOffset;
-      // When not null, the exit thunks, tail and RIP entries live here instead of at BlockBegin + ColdOffset.
+      // When not null, the tail and RIP entries live here instead of at BlockBegin + ColdOffset.
       uint8_t* ColdBegin {};
-      // Offset of the cold part in the contiguous layout, which is also the number of code bytes at BlockBegin.
+      // Offset of the tail in the contiguous layout, which is also the number of bytes at BlockBegin when split.
       size_t ColdOffset {};
 
       // Copies the block in its contiguous layout to Dest, which must hold Size bytes.
@@ -105,16 +99,12 @@ namespace CPU {
       // Shared-code modification spin-loop futex.
       uint32_t SpinLockFutex;
 
-      // Distance from the first exit thunk to this tail in the contiguous layout, or 0 without thunks.
-      // The thunks and the exit linker veneer fill this range, and they stay right before the tail when moved.
-      uint32_t OffsetToThunks;
-
       // If this block represents a single guest instruction.
       bool SingleInst;
 
-      uint8_t _Pad[7];
+      uint8_t _Pad[3];
     };
-    static_assert(sizeof(JITCodeTail) == 48, "JITCodeTail must not have implicit padding, it is stored in the DiskCache");
+    static_assert(sizeof(JITCodeTail) == 40, "JITCodeTail must not have implicit padding, it is stored in the DiskCache");
 
     /**
      * @brief Tells this CPUBackend to compile code for the provided IR and DebugData

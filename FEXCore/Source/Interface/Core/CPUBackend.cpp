@@ -345,37 +345,9 @@ namespace CPU {
       return;
     }
 
-    const auto Header = reinterpret_cast<const JITCodeHeader*>(BlockBegin);
-    const auto Tail = reinterpret_cast<const JITCodeTail*>(BlockBegin + Header->OffsetToBlockTail);
-    const size_t TailOffset = ColdOffset + Tail->OffsetToThunks;
-
     memcpy(Dest, BlockBegin, ColdOffset);
     memcpy(Dest + ColdOffset, ColdBegin, Size - ColdOffset);
-    reinterpret_cast<JITCodeHeader*>(Dest)->OffsetToBlockTail = TailOffset;
-
-    // Point every thunk caller back at the thunk's contiguous position, see Arm64JITCore::PlaceBlockInCodeBuffer.
-    const size_t NumThunks = Tail->OffsetToThunks ? Tail->OffsetToThunks / ExitThunkSize - 1 : 0;
-    for (size_t i = 0; i < NumThunks; ++i) {
-      const uint8_t* Thunk = ColdBegin + i * ExitThunkSize;
-      int32_t CallerOffset;
-      memcpy(&CallerOffset, Thunk + 4, sizeof(CallerOffset));
-      const size_t CallerPos = (Thunk + CallerOffset) - BlockBegin;
-      const size_t ThunkPos = ColdOffset + i * ExitThunkSize;
-      SetBranchTarget(Dest + CallerPos, Dest + ThunkPos);
-      const int32_t ContiguousCallerOffset = static_cast<int32_t>(static_cast<int64_t>(CallerPos) - static_cast<int64_t>(ThunkPos));
-      memcpy(Dest + ThunkPos + 4, &ContiguousCallerOffset, sizeof(ContiguousCallerOffset));
-    }
-  }
-
-  void CPUBackend::SetBranchTarget(uint8_t* Branch, const uint8_t* Target) {
-    uint32_t Inst;
-    memcpy(&Inst, Branch, sizeof(Inst));
-    // Only b and bl, which differ in bit 31, are emitted to exit thunks.
-    LOGMAN_THROW_A_FMT((Inst & 0x7C00'0000U) == 0x1400'0000U, "Exit thunk caller is not a b or bl");
-    const int64_t Imm = (reinterpret_cast<int64_t>(Target) - reinterpret_cast<int64_t>(Branch)) / 4;
-    LOGMAN_THROW_A_FMT(Imm >= -(1LL << 25) && Imm < (1LL << 25), "Exit thunk out of branch range");
-    Inst = (Inst & 0xFC00'0000U) | (static_cast<uint32_t>(Imm) & 0x03FF'FFFFU);
-    memcpy(Branch, &Inst, sizeof(Inst));
+    reinterpret_cast<JITCodeHeader*>(Dest)->OffsetToBlockTail = ColdOffset;
   }
 
   bool CPUBackend::IsAddressInCodeBuffer(uintptr_t Address) const {
