@@ -81,7 +81,11 @@ void GuestTHPPromoter::Init(FEXCore::Context::Context* CTX, VMATracking::VMATrac
   MaxBytes = static_cast<uint64_t>(GuestTHPMaxMB()) << 20;
   PeriodMs = std::max<uint32_t>(GuestTHPPeriodMs(), 10);
   BudgetPerPeriod = GuestTHPBudget();
-  StartPending.store(Enabled);
+}
+
+void GuestTHPPromoter::Arm() {
+  Armed = Enabled;
+  StartPending.store(Armed);
 }
 
 void GuestTHPPromoter::Start() {
@@ -123,7 +127,7 @@ void GuestTHPPromoter::OnForkChild() {
   CollapseNsMax = 0;
   SummaryLogged = false;
   StopRequested.store(0);
-  StartPending.store(Enabled);
+  StartPending.store(Armed);
 }
 
 void GuestTHPPromoter::LogSummary() {

@@ -30,8 +30,11 @@ public:
   static constexpr uint64_t ExtentSize = 2 * 1024 * 1024;
   static constexpr uint64_t PagesPerExtent = ExtentSize / 4096;
 
-  // Reads the config; the helper thread starts on the first MaybeStart call.
+  // Reads the config.
   void Init(FEXCore::Context::Context* CTX, VMATracking::VMATracking* VMATracking);
+
+  // Lets the next MaybeStart call start the helper; only frontends that set up host thread creation call this.
+  void Arm();
 
   // Starts the helper thread if it is enabled and not running yet.
   void MaybeStart() {
@@ -88,6 +91,7 @@ private:
   VMATracking::VMATracking* VMATracking {};
 
   bool Enabled {};
+  bool Armed {};
   uint64_t MaxBytes {};
   uint32_t PeriodMs {500};
   uint32_t BudgetPerPeriod {8};
