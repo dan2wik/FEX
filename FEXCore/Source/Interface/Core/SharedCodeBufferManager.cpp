@@ -15,6 +15,8 @@ namespace FEXCore::CPU {
 static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 16;
 // We don't want to move above 128MB atm because that means we will have to encode longer jumps
 static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 128;
+// Exits link to any other block of the buffer with a b or bl.
+static_assert(MAX_CODE_SIZE <= 1024 * 1024 * 128);
 
 static constexpr size_t HUGE_PAGE_SIZE = 2 * 1024 * 1024;
 
@@ -116,8 +118,9 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
 
   LookupCache = fextl::make_unique<GuestToHostMap>();
 
-  CodeBufferEnd = Ptr + UsableSize();
-  CodeBufferOffset = Ptr;
+  // Both cursors are 32-bit offsets.
+  LOGMAN_THROW_A_FMT(UsableSize() < (1ULL << 32) && (UsableSize() % 16) == 0, "Code buffer size not supported");
+  Cursors = InitialCursors();
 }
 
 CodeBuffer::~CodeBuffer() {

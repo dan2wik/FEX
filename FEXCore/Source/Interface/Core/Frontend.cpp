@@ -1456,10 +1456,27 @@ bool Decoder::CheckIfCacheable(FEXCore::Core::InternalThreadState& Thread, const
 }
 
 void Decoder::DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block) {
+  // Code in a read-only mapping only changes by relocation, so only values that can point near the image vary between runs.
+  const auto MayVary = [this](uint64_t Value) {
+    if (ExecutableRangeWritable) {
+      return true;
+    }
+    // Nothing is mapped below 64KiB, and a relocated value stays within 2GiB of the image.
+    constexpr uint64_t MinAddress = 0x1'0000ULL;
+    constexpr uint64_t Slack = 0x8000'0000ULL;
+    const uint64_t Low = std::max(ExecutableRangeBase > Slack ? ExecutableRangeBase - Slack : 0, MinAddress);
+    const uint64_t High = ExecutableRangeEnd > UINT64_MAX - Slack ? UINT64_MAX : ExecutableRangeEnd + Slack;
+    return Value >= Low && Value < High;
+  };
+  // A small displacement from a base register is a struct or stack offset and not an address.
+  const auto IsSmallDisplacement = [](int64_t Disp) {
+    return Disp > -0x10000 && Disp < 0x10000;
+  };
+
   FEXCore::X86Tables::DecodedOperand* LiteralToPatch = nullptr;
 
-  // cmp *, imm8 - seen varying in mono jitted code
-  {
+  // cmp *, imm8 - seen varying in mono jitted code, never relocated in a read-only mapping
+  if (ExecutableRangeWritable) {
     FEXCore::X86Tables::ModRMDecoded ModRM;
     ModRM.Hex = DecodeInst->ModRM;
     if ((DecodeInst->OPRaw == 0x80 || DecodeInst->OPRaw == 0x83) && ModRM.reg == 7 && LastFieldReadSize == 1) {
@@ -1502,6 +1519,9 @@ void Decoder::DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block) {
     if (LiteralToPatch && IsMOV && LiteralToPatch->Literal() < 0x10000ULL) {
       LiteralToPatch = nullptr;
     }
+    if (LiteralToPatch && !MayVary(LiteralToPatch->Literal())) {
+      LiteralToPatch = nullptr;
+    }
     if (LiteralToPatch && LiteralToPatch->Literal() != 0) {
       Type = DataMaskType::MOV;
     }
@@ -1536,12 +1556,16 @@ void Decoder::DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block) {
           // if it's a nop disp, only mask data out, no other action required
           Type = DataMaskType::NOP;
         } else if (OpToPatch->IsRIPRelative()) {
-          Type = DataMaskType::DISP;
-          OpToPatch->Data.RIPLiteral.PatchableDisp = true;
-          OpToPatch->Data.RIPLiteral.DispOffset = LastFieldReadOffset;
+          // The patched target is relative to the end of the displacement, so nothing may follow it (3DNow! has a trailing opcode).
+          if (LastFieldReadOffset + LastFieldReadSize == DecodeInst->InstSize) {
+            Type = DataMaskType::DISP;
+            OpToPatch->Data.RIPLiteral.PatchableDisp = true;
+            OpToPatch->Data.RIPLiteral.DispOffset = LastFieldReadOffset;
+          }
         } else if (OpToPatch->IsGPRIndirect()) {
-          // filter out disp8
-          if (!(ModRM.mod == 1)) {
+          // filter out disp8 and other small displacements
+          const int64_t Disp = static_cast<int32_t>(OpToPatch->Data.GPRIndirect.Displacement);
+          if (!(ModRM.mod == 1) && !IsSmallDisplacement(Disp) && MayVary(Disp)) {
             Type = DataMaskType::DISP;
             OpToPatch->Data.GPRIndirect.PatchableDisp = true;
             OpToPatch->Data.GPRIndirect.DispOffset = LastFieldReadOffset;
@@ -1549,8 +1573,10 @@ void Decoder::DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block) {
         } else if (OpToPatch->IsSIB()) {
           FEXCore::X86Tables::SIBDecoded SIB;
           SIB.Hex = DecodeInst->SIB;
-          // two disp32 cases here
-          if (ModRM.mod == 0b10 || (ModRM.mod == 0 && SIB.base == 0b101)) {
+          // two disp32 cases here, where only the one with a base register can be a small offset
+          const int64_t Disp = static_cast<int32_t>(OpToPatch->Data.SIB.Offset);
+          const bool HasDisp32 = (ModRM.mod == 0b10 && !IsSmallDisplacement(Disp)) || (ModRM.mod == 0 && SIB.base == 0b101);
+          if (HasDisp32 && MayVary(Disp)) {
             Type = DataMaskType::DISP;
             OpToPatch->Data.SIB.PatchableDisp = true;
             OpToPatch->Data.SIB.DispOffset = LastFieldReadOffset;

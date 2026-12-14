@@ -22,7 +22,7 @@ enum class RelocationTypes : uint32_t {
   RELOC_GUEST_RIP_LITERAL,
 
   // Fixed size guest RIP move
-  // 4 instruction constant generation
+  // Constant generation in RelocGuestRIP::Slots instructions
   // Aligned to struct RelocGuestRIP
   RELOC_GUEST_RIP_MOVE,
 
@@ -80,7 +80,10 @@ struct RelocGuestRIP final {
   // GPR index the constant is being moved to (for non-literal relocations)
   uint8_t RegisterIndex;
 
-  char Pad[3];
+  // Number of instructions reserved for the move (for non-literal relocations)
+  uint8_t Slots;
+
+  char Pad[2];
 
   // The base RIP (to be moved by the register for non-literal relocations).
   // In a serialized code cache, this is relative to the binary base address.
@@ -96,7 +99,10 @@ struct RelocGuestPatchableData final {
 
   uint8_t ValueSize;
 
-  char Pad[2];
+  // Number of instructions reserved for the move (for non-literal relocations)
+  uint8_t Slots;
+
+  char Pad[1];
 
   uint64_t SiteAddress;
 
@@ -126,6 +132,20 @@ union Relocation {
 
   RelocGuestPatchableData GuestPatchableData;
 };
+
+// Instruction slots reserved for a relocated move, enough for any value the relocation is normally applied with.
+constexpr int RelocatedMoveSlots(RelocationTypes Type, uint8_t ValueSize, bool Is64BitMode) {
+  switch (Type) {
+  // The value is sign extended from ValueSize bytes of guest code.
+  case RelocationTypes::RELOC_GUEST_PATCHABLE_DATA_MOVE: return ValueSize <= 2 ? 1 : ValueSize <= 4 ? 2 : 4;
+  // The value is a 32-bit CRC.
+  case RelocationTypes::RELOC_GUEST_PATCHABLE_CRC_MOVE: return 2;
+  // Guest addresses fit in 48 bits, or 32 bits for 32-bit guests.
+  case RelocationTypes::RELOC_GUEST_RIP_MOVE:
+  case RelocationTypes::RELOC_GUEST_PATCHABLE_RIP_MOVE: return Is64BitMode ? 3 : 2;
+  default: return 4;
+  }
+}
 
 uint64_t GetNamedSymbolLiteral(FEXCore::Context::ContextImpl&, RelocNamedSymbolLiteral::NamedSymbol);
 

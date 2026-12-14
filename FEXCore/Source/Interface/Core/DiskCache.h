@@ -96,11 +96,13 @@ namespace DiskCache {
       } RIPLiteral;
       struct __attribute__((packed)) {
         uint8_t RegisterIndex;
+        uint8_t Slots;
         uint64_t GuestRIP;
       } RIPMove;
       struct __attribute__((packed)) {
         uint8_t RegisterIndex;
         uint8_t ValueSize;
+        uint8_t Slots;
         uint32_t SiteOffset;
       } PatchableData;
     };
@@ -261,7 +263,12 @@ namespace DiskCache {
   // Revision 1 (eac-2612, on upstream 52): the eac-2611 series rebased onto FEX-2612.1 (POPF flags, IRET NT #GP,
   // MOV to and from FS/GS in 64-bit mode, instructions longer than 15 bytes raise #GP(0), ...).
   // Local fork: the eac-2612 series merged onto upstream 53 (mainline after FEX-2612), revision 1.
-  static constexpr uint16_t FormatVersion = 0x8000 | (1 << 8) | 53;
+  // Revision 2: smaller DiskCache patchable moves and fewer patched operands.
+  // Revision 3: 16-byte exit thunks with a per-unit linker veneer, JITCodeTail::Size covers only the code.
+  // Revision 4: exit thunks move to the cold end with the tail, JITCodeTail::OffsetToThunks.
+  // Revision 5: JITCodeTail without implicit padding, so no stale bytes are stored.
+  // Revision 6: exit thunks stay inline after the code, JITCodeTail::OffsetToThunks is gone again.
+  static constexpr uint16_t FormatVersion = 0x8000 | (6 << 8) | 53;
 
   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
 

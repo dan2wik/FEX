@@ -899,15 +899,20 @@ namespace DiskCache {
 
     auto KeyPrefix = (Region && Region->FileStartVA) ? "file" : "anon";
 
+    // The cached blob has the contiguous layout, while the live tail may live at the cold end of the code buffer.
+    fextl::vector<uint8_t> LiveCode(CompiledCode.Size);
+    CompiledCode.CopyContiguous(LiveCode.data());
+    const uint8_t* LiveBegin = LiveCode.data();
+
     if (Hit.HostCode.size() != CompiledCode.Size) {
       LogMan::Msg::EFmt("DiskCache: validate host size mismatch key={}-{:x} cached={} live={}", KeyPrefix, GuestCodeKey,
                         Hit.HostCode.size(), CompiledCode.Size);
-    } else if (memcmp(Hit.HostCode.data(), CompiledCode.BlockBegin, CompiledCode.Size) != 0) {
+    } else if (memcmp(Hit.HostCode.data(), LiveBegin, CompiledCode.Size) != 0) {
       bool PreviousByteDiff = false;
       size_t FirstDiff = 0;
       size_t DiffCount = 0;
       for (size_t i = 0; i < CompiledCode.Size; i++) {
-        if (Hit.HostCode[i] != CompiledCode.BlockBegin[i]) {
+        if (Hit.HostCode[i] != LiveBegin[i]) {
           if (DiffCount == 0) {
             FirstDiff = i;
           }
@@ -926,7 +931,7 @@ namespace DiskCache {
       LogMan::Msg::EFmt("DiskCache: validate host code mismatch key={}-{:x} size={} firstoffset={} ndiff={} cached=[{:02x}] live=[{:02x}]",
                         KeyPrefix, GuestCodeKey, CompiledCode.Size, FirstDiff, DiffCount,
                         fmt::join(std::span<const uint8_t> {Hit.HostCode.data() + DiffStart, ContextBytes}, " "),
-                        fmt::join(std::span<const uint8_t> {CompiledCode.BlockBegin + DiffStart, ContextBytes}, " "));
+                        fmt::join(std::span<const uint8_t> {LiveBegin + DiffStart, ContextBytes}, " "));
     }
   }
 
@@ -1074,7 +1079,8 @@ namespace DiskCache {
       .ThunkRelocCount = ThunkRelocCount,
     };
 
-    memcpy(BlobData + HostCodeOffset, CompiledCode.BlockBegin, CompiledCode.Size);
+    // The blob always has the contiguous layout, with the tail right after the code.
+    CompiledCode.CopyContiguous(BlobData + HostCodeOffset);
 
     // pack and relocate entrypoints
     auto* EntryRIPs = reinterpret_cast<uint64_t*>(BlobData + EntryPointRIPsOffset);
@@ -1118,6 +1124,7 @@ namespace DiskCache {
         SmallReloc.Offset = Reloc.Header.Offset;
         SmallReloc.Type = uint8_t(Reloc.Header.Type);
         SmallReloc.RIPMove.RegisterIndex = Reloc.GuestRIP.RegisterIndex;
+        SmallReloc.RIPMove.Slots = Reloc.GuestRIP.Slots;
         SmallReloc.RIPMove.GuestRIP = Reloc.GuestRIP.GuestRIP - GuestRIP;
         SmallRelocs[SmallIdx++] = SmallReloc;
         break;
@@ -1132,6 +1139,7 @@ namespace DiskCache {
         SmallReloc.Type = uint8_t(Reloc.Header.Type);
         SmallReloc.PatchableData.RegisterIndex = Reloc.GuestPatchableData.RegisterIndex;
         SmallReloc.PatchableData.ValueSize = Reloc.GuestPatchableData.ValueSize;
+        SmallReloc.PatchableData.Slots = Reloc.GuestPatchableData.Slots;
         SmallReloc.PatchableData.SiteOffset = uint32_t(Reloc.GuestPatchableData.SiteAddress - GuestRIP);
         SmallRelocs[SmallIdx++] = SmallReloc;
 

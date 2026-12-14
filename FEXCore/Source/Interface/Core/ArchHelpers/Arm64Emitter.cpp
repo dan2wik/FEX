@@ -575,6 +575,70 @@ void Arm64Emitter::LoadConstant(ARMEmitter::Size s, ARMEmitter::Register Reg, ui
   }
 }
 
+struct ConstantShape final {
+  // Number of 16-bit parts that are not zero.
+  int NonZeroParts {};
+  // Number of 16-bit parts that are not all ones.
+  int NonOnesParts {};
+  bool UseLogical {};
+  int Slots {};
+};
+
+static ConstantShape GetConstantShape(uint64_t Constant) {
+  ConstantShape Shape {};
+  for (int i = 0; i < 4; ++i) {
+    const uint16_t Part = (Constant >> (i * 16)) & 0xFFFF;
+    Shape.NonZeroParts += Part != 0;
+    Shape.NonOnesParts += Part != 0xFFFF;
+  }
+
+  // A single move is preferred over a logical immediate because hardware can rename it.
+  const int MoveSlots = std::max(std::min(Shape.NonZeroParts, Shape.NonOnesParts), 1);
+  Shape.UseLogical = MoveSlots > 1 && ARMEmitter::Emitter::IsImmLogical(Constant, 64);
+  Shape.Slots = Shape.UseLogical ? 1 : MoveSlots;
+  return Shape;
+}
+
+int Arm64Emitter::ConstantSlots(uint64_t Constant) {
+  return GetConstantShape(Constant).Slots;
+}
+
+bool Arm64Emitter::LoadConstantSlots(ARMEmitter::Register Reg, uint64_t Constant, int Slots) {
+  const auto Shape = GetConstantShape(Constant);
+  if (Shape.Slots > Slots) {
+    return false;
+  }
+
+  if (Shape.UseLogical) {
+    orr(ARMEmitter::Size::i64Bit, Reg, ARMEmitter::Reg::zr, Constant);
+  } else {
+    // movn starts from all ones, so it wins when fewer parts differ from 0xFFFF than from zero.
+    const bool UseMovn = Shape.NonOnesParts < Shape.NonZeroParts;
+    const uint16_t SkipPart = UseMovn ? 0xFFFF : 0;
+    bool First = true;
+    for (int i = 0; i < 4; ++i) {
+      const uint16_t Part = (Constant >> (i * 16)) & 0xFFFF;
+      // The last part is always emitted if nothing was emitted yet, which covers zero and all ones.
+      if (Part == SkipPart && !(First && i == 3)) {
+        continue;
+      }
+      if (!First) {
+        movk(ARMEmitter::Size::i64Bit, Reg, Part, i * 16);
+      } else if (UseMovn) {
+        movn(ARMEmitter::Size::i64Bit, Reg, static_cast<uint16_t>(~Part), i * 16);
+      } else {
+        movz(ARMEmitter::Size::i64Bit, Reg, Part, i * 16);
+      }
+      First = false;
+    }
+  }
+
+  for (int i = Shape.Slots; i < Slots; ++i) {
+    nop();
+  }
+  return true;
+}
+
 void Arm64Emitter::PushCalleeSavedRegisters() {
   // We need to save pairs of registers
   // We save r19-r30

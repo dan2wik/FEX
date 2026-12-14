@@ -8,7 +8,7 @@
       "SVE256",
       "AFP"
     ],
-    "BinaryCacheVersion": 33077
+    "BinaryCacheVersion": 34357
   },
   "Instructions": {
     "psrlw xmm0, xmm1": {

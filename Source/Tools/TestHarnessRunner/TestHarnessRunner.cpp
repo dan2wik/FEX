@@ -15,6 +15,7 @@ $end_info$
 #include "LinuxSyscalls/x32/Syscalls.h"
 #include "LinuxSyscalls/x64/Syscalls.h"
 #include "LinuxSyscalls/SignalDelegator.h"
+#include "PThreadHandlers.h"
 #endif
 
 #include "Common/HostFeatures.h"
@@ -194,6 +195,11 @@ int main(int argc, char** argv, char** const envp) {
 
   bool SupportsAVX = false;
   FEXCore::Core::CPUState State;
+
+#ifndef _WIN32
+  // Lets FEXCore start helper threads such as the DiskCache writer.
+  FEX::PThreadHandlers::Setup();
+#endif
 
   auto HostFeatures = FEX::FetchHostFeatures(Loader.Is64BitMode());
   auto CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
@@ -379,6 +385,9 @@ int main(int argc, char** argv, char** const envp) {
 
 
   SignalDelegation.reset();
+
+  // Stops the DiskCache writer thread before the config it reads is freed.
+  CTX.reset();
 
   FEXCore::Config::Shutdown();
 
