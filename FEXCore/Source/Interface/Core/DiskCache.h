@@ -264,7 +264,8 @@ namespace DiskCache {
   // MOV to and from FS/GS in 64-bit mode, instructions longer than 15 bytes raise #GP(0), ...).
   // Local fork: the eac-2612 series merged onto upstream 53 (mainline after FEX-2612), revision 1.
   // Revision 2: smaller DiskCache patchable moves and fewer patched operands.
-  static constexpr uint16_t FormatVersion = 0x8000 | (2 << 8) | 53;
+  // Revision 3: 16-byte exit thunks with a per-unit linker veneer, JITCodeTail::Size covers only the code.
+  static constexpr uint16_t FormatVersion = 0x8000 | (3 << 8) | 53;
 
   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
 

@@ -48,11 +48,13 @@ namespace HLE {
 } // namespace FEXCore
 
 namespace FEXCore::Context {
+// Data of an exit thunk, which starts with a 4 byte `bl` to the unit's exit linker veneer.
 struct FEX_PACKED ExitFunctionLinkData {
-  uint64_t HostCode;
+  // Offset from the thunk start to the branch that jumps to the thunk.
+  int32_t CallerOffset;
   uint64_t GuestRIP;
-  int64_t CallerOffset;
 };
+static_assert(sizeof(ExitFunctionLinkData) == 12);
 
 struct CustomIRResult {
   void* Creator;

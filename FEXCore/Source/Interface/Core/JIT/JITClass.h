@@ -659,7 +659,9 @@ private:
 
   void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF);
 
-  [[nodiscard]] CodeBuffer::CodeBufferAllocation AllocateCodeBufferInSharedCache(size_t Size);
+  [[nodiscard]] CodeBuffer::CodeBufferAllocation AllocateCodeBufferInSharedCache(size_t Size, size_t ColdSize);
+  // Copies a block in its contiguous layout into the code buffer, moving its tail and RIP entries to the cold end.
+  [[nodiscard]] CPUBackend::CompiledCode PlaceBlockInCodeBuffer(const uint8_t* Block, size_t Size);
 
 #define DEF_OP(x) void Op_##x(IR::IROp_Header const* IROp, IR::Ref Node)
 

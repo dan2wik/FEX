@@ -112,56 +112,25 @@ DEF_OP(ExitFunction) {
       //    04: stp RetReg, TMP1, [SpReg, -0x10]!
       //    08: bl JmpThunk00
       //    JmpThunk00:
-      //    00: b 0x8
+      //    00: bl ExitLinkerVeneer
+      //    04: CallerOffset (4 bytes)
+      //    08: GuestRIP (8 bytes)
+      //    ExitLinkerVeneer (one per unit, after all thunks):
+      //    00: ldr TMP1, <Shared exit linker>
       //    04: br TMP1
-      //    08: ldr TMP1, <Shared exit linker>
-      //    0c: blr TMP1
-      //    10: HostCode
-      //    18: GuestRIP
-      //    20: CallerOffset
       //
-      // Call with known return block after backpatching - linked in branch immediate range
+      // Call with known return block after backpatching
       //    00: adr TMP1, 0xC
       //    04: stp RetReg, TMP1, [SpReg, -0x10]!
       //    08: bl HostCode                                        - MODIFIED
       //
-      // Call with known return block after backpatching - linked out of range
-      //    00: adr TMP1, 0xC
-      //    04: stp RetReg, TMP1, [SpReg, -0x10]!
-      //    08: bl JmpThunk00
-      //    JmpThunk00:
-      //    00: ldr TMP1, 0x10                                     - MODIFIED 2nd
-      //    04: br TMP1
-      //    08: ldr TMP1, <Shared exit linker>
-      //    0c: blr TMP1
-      //    10: HostCode                                           - MODIFIED 1st
-      //    18: GuestRIP
-      //    20: CallerOffset
-      //
       // Jump - unlinked
       //    00: b JmpThunk00
-      //    JmpThunk00:
-      //    00: b 0x8
-      //    04: br TMP1
-      //    08: ldr TMP1, <Shared exit linker>
-      //    0c: blr TMP1
-      //    10: HostCode
-      //    18: GuestRIP
-      //    20: CallerOffset
       //
-      // Jump after backpatching - linked in branch immediate range
+      // Jump after backpatching
       //    00: b HostCode                                         - MODIFIED
       //
-      // Jump after backpatching - linked out of range
-      //    00: b JmpThunk00
-      //    JmpThunk00:
-      //    00: ldr TMP1, 0x10                                     - MODIFIED 2nd
-      //    04: br TMP1
-      //    08: ldr TMP1, <Shared exit linker>
-      //    0c: blr TMP1
-      //    10: HostCode                                           - MODIFIED 1st
-      //    18: GuestRIP
-      //    20: CallerOffset
+      // A code buffer is at most 128MiB, so every link target is in branch immediate range.
 
       ARMEmitter::ForwardLabel l_BranchHost;
       ARMEmitter::ForwardLabel l_CallReturn;

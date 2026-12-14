@@ -10,6 +10,7 @@
 #include <FEXCore/Utils/PrctlUtils.h>
 
 #include <cstdint>
+#include <cstring>
 
 namespace FEXCore {
 namespace CPU {
@@ -336,6 +337,17 @@ namespace CPU {
       return std::exchange(CurrentCodeBuffer, NewCodeBuffer);
     }
     return nullptr;
+  }
+
+  void CPUBackend::CompiledCode::CopyContiguous(uint8_t* Dest) const {
+    if (!ColdBegin) {
+      memcpy(Dest, BlockBegin, Size);
+      return;
+    }
+
+    memcpy(Dest, BlockBegin, ColdOffset);
+    memcpy(Dest + ColdOffset, ColdBegin, Size - ColdOffset);
+    reinterpret_cast<JITCodeHeader*>(Dest)->OffsetToBlockTail = ColdOffset;
   }
 
   bool CPUBackend::IsAddressInCodeBuffer(uintptr_t Address) const {

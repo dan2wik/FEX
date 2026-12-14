@@ -33,36 +33,37 @@ struct CodeBuffer {
 
   // Atomically allocate a fixed size buffer out of the current allocated codebuffer.
   // Lockless because it's just a linear allocator.
+  // Hot code grows up from the start of the buffer, cold data grows down from its end, and the buffer is full when they meet.
   struct CodeBufferAllocation {
     const uint8_t* BufferBase;
     uint8_t* BufferAllocationOffset;
+    // Allocation from the cold end, or nullptr if no cold bytes were requested.
+    uint8_t* ColdAllocationOffset;
   };
 
-  CodeBufferAllocation AtomicAllocateBuffer(size_t Size) {
+  CodeBufferAllocation AtomicAllocateBuffer(size_t Size, size_t ColdSize = 0) {
     Size = FEXCore::AlignUp(Size, 16);
-    LOGMAN_THROW_A_FMT(reinterpret_cast<uintptr_t>(CodeBufferOffset.load()) % 16 == 0, "Buffer needs to always be 16B aligned!");
+    ColdSize = FEXCore::AlignUp(ColdSize, 16);
 
-    auto ExpectedOffset = CodeBufferOffset.load(std::memory_order_relaxed);
-    auto DesiredOffset = ExpectedOffset + Size;
-
-    if (DesiredOffset > CodeBufferEnd) {
-      // Couldn't fit.
-      return {};
-    }
-
-    while (!CodeBufferOffset.compare_exchange_strong(ExpectedOffset, DesiredOffset)) {
-      DesiredOffset = ExpectedOffset + Size;
-
-      if (DesiredOffset > CodeBufferEnd) {
+    auto Expected = Cursors.load(std::memory_order_relaxed);
+    uint64_t Desired;
+    do {
+      const uint64_t Low = Expected & 0xFFFF'FFFFULL;
+      const uint64_t High = Expected >> 32;
+      if (Low + Size + ColdSize > High) {
         // Couldn't fit.
         return {};
       }
-    }
+      Desired = (Low + Size) | ((High - ColdSize) << 32);
+    } while (!Cursors.compare_exchange_weak(Expected, Desired));
 
     // Managed to fit.
+    const uint64_t Low = Expected & 0xFFFF'FFFFULL;
+    const uint64_t NewHigh = Desired >> 32;
     return {
       .BufferBase = Ptr,
-      .BufferAllocationOffset = ExpectedOffset,
+      .BufferAllocationOffset = Ptr + Low,
+      .ColdAllocationOffset = ColdSize ? Ptr + NewHigh : nullptr,
     };
   }
 
@@ -77,13 +78,14 @@ struct CodeBuffer {
   }
 
   // Returns the num of bytes currently allocated from the allocator.
+  // Cold allocations from the end of the buffer are not included.
   size_t AllocatedSpaceUsed() const {
-    return CodeBufferOffset - Ptr;
+    return Cursors.load() & 0xFFFF'FFFFULL;
   }
 
   // Trivially reset the allocator.
   void Reset() {
-    CodeBufferOffset = Ptr;
+    Cursors = InitialCursors();
   }
 
   // Returns the base of the buffer.
@@ -93,11 +95,14 @@ struct CodeBuffer {
 
 private:
   uint8_t* Ptr;
-  uint8_t* CodeBufferEnd;
   size_t AllocatedSize; // including guard page; see UsableSize()
 
-  // Code buffer allocation information.
-  std::atomic<uint8_t*> CodeBufferOffset {};
+  // Code buffer allocation information: the hot cursor offset in the low 32 bits and the cold cursor offset in the high 32 bits.
+  std::atomic<uint64_t> Cursors {};
+
+  uint64_t InitialCursors() const {
+    return static_cast<uint64_t>(UsableSize()) << 32;
+  }
 };
 
 /**

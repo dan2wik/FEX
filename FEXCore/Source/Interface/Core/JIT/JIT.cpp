@@ -506,8 +506,11 @@ void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
   }
 }
 
+// The thunk starts with a `bl` to the exit linker veneer, so the link record that `bl` passes in LR follows it.
+static constexpr uintptr_t ExitThunkRecordOffset = 4;
+
 static void DirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record, bool Call) {
-  uintptr_t JumpThunkStartAddress = reinterpret_cast<uintptr_t>(Record) - 0x10;
+  uintptr_t JumpThunkStartAddress = reinterpret_cast<uintptr_t>(Record) - ExitThunkRecordOffset;
   uintptr_t CallerAddress = JumpThunkStartAddress + Record->CallerOffset;
   auto BranchOffset = JumpThunkStartAddress / 4 - CallerAddress / 4;
 
@@ -522,19 +525,6 @@ static void DirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record, 
 
   std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(CallerAddress)).store(BranchInst, std::memory_order::relaxed);
   ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(CallerAddress), 4);
-}
-
-static void IndirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record) {
-  uintptr_t JumpThunkStartAddress = reinterpret_cast<uintptr_t>(Record) - 0x10;
-  uint32_t BranchInst = 0;
-  ARMEmitter::Emitter BranchEmit(reinterpret_cast<uint8_t*>(&BranchInst), 4);
-  // Restore branch +2 instructions to jump to the linker block
-  BranchEmit.b(0x2);
-
-  std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(JumpThunkStartAddress)).store(BranchInst, std::memory_order::relaxed);
-  ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
-
-  // No need to reset HostCode here as the exit linker pointer is stored separately, and if the block is relinked it will be updated.
 }
 
 uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record) {
@@ -565,9 +555,14 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
   }
 
   // See ExitFunction in BranchOps.cpp for an assembly level view of the handled cases.
-  uintptr_t JumpThunkStartAddress = reinterpret_cast<uintptr_t>(Record) - 0x10;
+  uintptr_t JumpThunkStartAddress = reinterpret_cast<uintptr_t>(Record) - ExitThunkRecordOffset;
   uintptr_t CallerAddress = JumpThunkStartAddress + Record->CallerOffset;
   auto BranchOffset = HostCode / 4 - CallerAddress / 4;
+
+  // A code buffer is at most 128MiB, so this only fails for a failed compile; the exit then stays unlinked.
+  if (!HostCode || !ARMEmitter::Emitter::IsInt26(BranchOffset)) {
+    return HostCode;
+  }
 
   uint32_t ExpectedKnownCallMarkerInst = 0;
   ARMEmitter::Emitter ExpectedKnownCallMarkerEmit(reinterpret_cast<uint8_t*>(&ExpectedKnownCallMarkerInst), 4);
@@ -583,39 +578,23 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
   // be generated avoiding any false positives.
   uintptr_t KnownCallMarkerAddr = CallerAddress - 0x8;
   uint32_t KnownCallMarkerInst = *reinterpret_cast<uint32_t*>(KnownCallMarkerAddr);
-  if (ARMEmitter::Emitter::IsInt26(BranchOffset)) {
-    // Directly patch the callsite with the appropriate branch instruction.
-    uint32_t BranchInst = 0;
-    ARMEmitter::Emitter BranchEmit(reinterpret_cast<uint8_t*>(&BranchInst), 4);
 
-    if (KnownCallMarkerInst == ExpectedKnownCallMarkerInst) {
-      BranchEmit.bl(BranchOffset);
-      Thread->LookupCache->AddBlockLink(
-        GuestRip, Record, [](FEXCore::Context::ExitFunctionLinkData* Record) { DirectBlockDelinker(Record, true); }, lk);
-    } else {
-      BranchEmit.b(BranchOffset);
-      Thread->LookupCache->AddBlockLink(
-        GuestRip, Record, [](FEXCore::Context::ExitFunctionLinkData* Record) { DirectBlockDelinker(Record, false); }, lk);
-    }
+  // Directly patch the callsite with the appropriate branch instruction.
+  uint32_t BranchInst = 0;
+  ARMEmitter::Emitter BranchEmit(reinterpret_cast<uint8_t*>(&BranchInst), 4);
 
-    std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(CallerAddress)).store(BranchInst, std::memory_order::relaxed);
-    ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(CallerAddress), 4);
+  if (KnownCallMarkerInst == ExpectedKnownCallMarkerInst) {
+    BranchEmit.bl(BranchOffset);
+    Thread->LookupCache->AddBlockLink(
+      GuestRip, Record, [](FEXCore::Context::ExitFunctionLinkData* Record) { DirectBlockDelinker(Record, true); }, lk);
   } else {
-    // This case is common between calls and jumps as the thunk callsite can be left untouched.
-    std::atomic_ref<uint64_t>(Record->HostCode).store(HostCode, std::memory_order::seq_cst);
-#ifdef ARCHITECTURE_arm64
-    // Make memory write visible to other threads reading the same location
-    asm volatile("dc cvau, %0; dsb ish" : : "r"(Record->HostCode) :);
-#endif
-
-    uint32_t LdrInst = 0;
-    ARMEmitter::Emitter LdrEmit(reinterpret_cast<uint8_t*>(&LdrInst), 4);
-    LdrEmit.ldr(TMP1, reinterpret_cast<uint64_t>(&Record->HostCode) - JumpThunkStartAddress);
-    std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(JumpThunkStartAddress)).store(LdrInst, std::memory_order::relaxed);
-    ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
-
-    Thread->LookupCache->AddBlockLink(GuestRip, Record, IndirectBlockDelinker, lk);
+    BranchEmit.b(BranchOffset);
+    Thread->LookupCache->AddBlockLink(
+      GuestRip, Record, [](FEXCore::Context::ExitFunctionLinkData* Record) { DirectBlockDelinker(Record, false); }, lk);
   }
+
+  std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(CallerAddress)).store(BranchInst, std::memory_order::relaxed);
+  ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(CallerAddress), 4);
 
   return HostCode;
 }
@@ -829,7 +808,7 @@ void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool C
 }
 
 
-CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(size_t Size) {
+CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(size_t Size, size_t ColdSize) {
   CodeBuffer::CodeBufferAllocation AllocatedInfo {};
   LOGMAN_THROW_A_FMT(CurrentCodeBuffer->LookupCache.get() == ThreadState->LookupCache->Shared, "INVARIANT VIOLATED: SharedLookupCache "
                                                                                                "doesn't match up!\n");
@@ -842,7 +821,7 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
 
   // Attempt to allocate a buffer from the SharedCodeBuffers.
   while (AllocatedInfo.BufferAllocationOffset == nullptr) {
-    AllocatedInfo = CurrentCodeBuffer->AtomicAllocateBuffer(Size);
+    AllocatedInfo = CurrentCodeBuffer->AtomicAllocateBuffer(Size, ColdSize);
 
     if (AllocatedInfo.BufferAllocationOffset == nullptr) {
       // If it didn't fit then clear the buffer and try again.
@@ -853,6 +832,41 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
   }
 
   return AllocatedInfo;
+}
+
+CPUBackend::CompiledCode Arm64JITCore::PlaceBlockInCodeBuffer(const uint8_t* Block, size_t Size) {
+  LOGMAN_THROW_A_FMT(Size % 16 == 0, "Needs to be 16B aligned!");
+  const uint32_t TailOffset = reinterpret_cast<const JITCodeHeader*>(Block)->OffsetToBlockTail;
+  LOGMAN_THROW_A_FMT(TailOffset < Size && (TailOffset % alignof(JITCodeTail)) == 0, "Bad block tail offset");
+
+  // The AOT code cache saves and validates the code buffer as one range, so it needs the tail next to the code.
+  auto& AOTCache = CTX->GetCodeCache();
+  const bool Split = !AOTCache.IsGeneratingCache && !AOTCache.EnableCodeCaching() && !AOTCache.EnableCodeCacheValidation();
+  const size_t HotSize = Split ? AlignUp(TailOffset, 16) : Size;
+  const size_t ColdSize = Split ? Size - TailOffset : 0;
+
+  auto AllocatedInfo = AllocateCodeBufferInSharedCache(HotSize, ColdSize);
+  // NOTE: 16-byte alignment of the new cursor offset must be preserved for block linking records
+  LOGMAN_THROW_A_FMT((reinterpret_cast<uintptr_t>(AllocatedInfo.BufferAllocationOffset) % 16) == 0, "Allocated buffer wasn't 16B "
+                                                                                                    "aligned?");
+
+  CPUBackend::CompiledCode Result {};
+  Result.BlockBegin = AllocatedInfo.BufferAllocationOffset;
+  Result.Size = Size;
+  Result.HostCodeOffset = Result.BlockBegin - CurrentCodeBuffer->GetBufferBase();
+  Result.ColdOffset = TailOffset;
+
+  if (Split) {
+    memcpy(Result.BlockBegin, Block, TailOffset);
+    memcpy(AllocatedInfo.ColdAllocationOffset, Block + TailOffset, ColdSize);
+    Result.ColdBegin = AllocatedInfo.ColdAllocationOffset;
+    // The cold end is always above the hot end of the same buffer, and the buffer is smaller than 4GiB.
+    reinterpret_cast<JITCodeHeader*>(Result.BlockBegin)->OffsetToBlockTail = static_cast<uint32_t>(Result.ColdBegin - Result.BlockBegin);
+  } else {
+    memcpy(Result.BlockBegin, Block, Size);
+  }
+
+  return Result;
 }
 
 CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
@@ -1019,35 +1033,38 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   }
   PendingTargetLabel = nullptr;
 
-  ARMEmitter::ForwardLabel l_ExitLink;
-  for (auto& PendingJumpThunk : PendingJumpThunks) {
-    // Align as 64-bit atomics are used on the HostCode field.
+  if (!PendingJumpThunks.empty()) {
+    // Each thunk is `bl ExitLinkerVeneer; CallerOffset (4 bytes); GuestRIP (8 bytes)`, see ExitFunctionLinkData.
+    // Align so that every GuestRIP literal is 8-byte aligned.
     Align(8);
 
-    ARMEmitter::ForwardLabel l_DoLink;
-    uint64_t ThunkAddress = GetCursorAddress<uint64_t>();
-    BindOrRestart(&PendingJumpThunk.Label);
-    b_OrRestart(&l_DoLink);
-    br(TMP1);
-    BindOrRestart(&l_DoLink);
-    ldr(TMP1, &l_ExitLink);
-    blr(TMP1);
+    ARMEmitter::ForwardLabel l_ExitLinkerVeneer;
+    for (auto& PendingJumpThunk : PendingJumpThunks) {
+      uint64_t ThunkAddress = GetCursorAddress<uint64_t>();
+      BindOrRestart(&PendingJumpThunk.Label);
+      bl_OrRestart(&l_ExitLinkerVeneer);
 
-    // This is a ExitFunctionLinkData struct
-    BindOrRestart(&l_ExitLink);
-    dc64(0); // HostCode
-    if (PendingJumpThunk.PatchSiteAddress) {
-      // GuestRIP with an extra step
-      PlaceNamedSymbolLiteral(
-        InsertGuestPatchableRIPLiteral(PendingJumpThunk.GuestRIP, PendingJumpThunk.PatchSiteAddress, PendingJumpThunk.PatchSiteSize));
-    } else {
-      PlaceNamedSymbolLiteral(InsertGuestRIPLiteral(PendingJumpThunk.GuestRIP)); // GuestRIP
+      const int64_t CallerOffset = static_cast<int64_t>(PendingJumpThunk.CallerAddress - ThunkAddress);
+      LOGMAN_THROW_A_FMT(CallerOffset >= INT32_MIN && CallerOffset <= INT32_MAX, "Exit thunk caller is too far away");
+      dc32(static_cast<uint32_t>(static_cast<int32_t>(CallerOffset)));
+
+      if (PendingJumpThunk.PatchSiteAddress) {
+        // GuestRIP with an extra step
+        PlaceNamedSymbolLiteral(
+          InsertGuestPatchableRIPLiteral(PendingJumpThunk.GuestRIP, PendingJumpThunk.PatchSiteAddress, PendingJumpThunk.PatchSiteSize));
+      } else {
+        PlaceNamedSymbolLiteral(InsertGuestRIPLiteral(PendingJumpThunk.GuestRIP)); // GuestRIP
+      }
     }
-    dc64(PendingJumpThunk.CallerAddress - ThunkAddress); // CallerOffset
-  }
 
-  BindOrRestart(&l_ExitLink);
-  PlaceNamedSymbolLiteral(InsertNamedSymbolLiteral(RelocNamedSymbolLiteral::NamedSymbol::SYMBOL_LITERAL_EXITFUNCTION_LINKER));
+    // The veneer keeps LR, which points at the link record of the thunk that called it.
+    ARMEmitter::ForwardLabel l_ExitLink;
+    BindOrRestart(&l_ExitLinkerVeneer);
+    ldr(TMP1, &l_ExitLink);
+    br(TMP1);
+    BindOrRestart(&l_ExitLink);
+    PlaceNamedSymbolLiteral(InsertNamedSymbolLiteral(RelocNamedSymbolLiteral::NamedSymbol::SYMBOL_LITERAL_EXITFUNCTION_LINKER));
+  }
 
   // CodeSize not including the header or tail data.
   const uint64_t CodeOnlySize = GetCursorAddress<uint8_t*>() - CodeBegin;
@@ -1110,8 +1127,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   // Beginning of emission is guaranteed to be offset zero. So the code data size is just the current cursor offset.
   CodeData.Size = GetCursorOffset();
 
-  // Finalize and write block tail data
-  JITBlockTail.Size = CodeData.Size;
+  // Finalize and write block tail data, where Size only covers the code because the tail may be moved away from it.
+  JITBlockTail.Size = JITBlockTailLocation - CodeData.BlockBegin;
   {
     memcpy(JITBlockTailLocation, &JITBlockTail, sizeof(JITBlockTail));
     SetCursorOffset(JITBlockTailLocation - CodeData.BlockBegin + offsetof(JITCodeTail, RIP));
@@ -1123,24 +1140,18 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
   // Migrate the compile output from temporary storage to the actual CodeBuffer.
   {
-    LOGMAN_THROW_A_FMT(CodeData.Size % 16 == 0, "Needs to be 16B aligned!");
-
-    auto AllocatedInfo = AllocateCodeBufferInSharedCache(CodeData.Size);
-    // NOTE: 16-byte alignment of the new cursor offset must be preserved for block linking records
-    LOGMAN_THROW_A_FMT((reinterpret_cast<uintptr_t>(AllocatedInfo.BufferAllocationOffset) % 16) == 0, "Allocated buffer wasn't 16B "
-                                                                                                      "aligned?");
+    auto Placed = PlaceBlockInCodeBuffer(TempCodeBuffer, CodeData.Size);
 
     // Adjust host addresses
-    const auto Delta = AllocatedInfo.BufferAllocationOffset - CodeData.BlockBegin;
+    const auto Delta = Placed.BlockBegin - CodeData.BlockBegin;
     CodeData.BlockBegin += Delta;
     for (auto& EntryPoint : CodeData.EntryPoints) {
       EntryPoint.second += Delta;
     }
     CodeBegin += Delta;
-    CodeData.HostCodeOffset = CodeData.BlockBegin - CurrentCodeBuffer->GetBufferBase();
-
-    // Copy over CodeBuffer contents
-    memcpy(AllocatedInfo.BufferAllocationOffset, TempCodeBuffer, CodeData.Size);
+    CodeData.HostCodeOffset = Placed.HostCodeOffset;
+    CodeData.ColdBegin = Placed.ColdBegin;
+    CodeData.ColdOffset = Placed.ColdOffset;
   }
 
   TempCodeBufferAllocator.DelayedDisownBuffer();
@@ -1171,7 +1182,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   }
 #endif
 
-  DebugData->HostCodeSize = CodeData.Size;
+  DebugData->HostCodeSize = CodeData.ColdOffset;
   DebugData->Relocations = &Relocations;
 
   this->IR = nullptr;
@@ -1182,16 +1193,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 CPUBackend::CompiledCode Arm64JITCore::LoadCachedCode(std::span<const uint8_t> HostBytes) {
   // we stored it aligned, better still be?
   LOGMAN_THROW_A_FMT(HostBytes.size() % 16 == 0, "Needs to be 16B aligned!");
-  auto AllocatedInfo = AllocateCodeBufferInSharedCache(HostBytes.size());
-
-  uint8_t* Dest = AllocatedInfo.BufferAllocationOffset;
-  memcpy(Dest, HostBytes.data(), HostBytes.size());
-  ClearICache(Dest, HostBytes.size());
-
-  CPUBackend::CompiledCode Result;
-  Result.BlockBegin = Dest;
-  Result.Size = HostBytes.size();
-  Result.HostCodeOffset = Dest - CurrentCodeBuffer->GetBufferBase();
+  auto Result = PlaceBlockInCodeBuffer(HostBytes.data(), HostBytes.size());
+  ClearICache(Result.BlockBegin, Result.ColdOffset);
   return Result;
 }
 

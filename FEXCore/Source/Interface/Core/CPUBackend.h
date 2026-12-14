@@ -55,10 +55,17 @@ namespace CPU {
       // Where this code block begins.
       uint8_t* BlockBegin;
       fextl::map<uint64_t, uint8_t*> EntryPoints;
-      // The total size of the codeblock from [BlockBegin, BlockBegin+Size).
+      // The total size of the codeblock in its contiguous layout, including the tail and RIP entries.
       size_t Size;
       // Offset of BlockBegin from the start of the CodeBuffer it lives in
       uint64_t HostCodeOffset;
+      // When not null, the tail and RIP entries live here instead of at BlockBegin + ColdOffset.
+      uint8_t* ColdBegin {};
+      // Offset of the tail in the contiguous layout, which is also the number of bytes at BlockBegin when split.
+      size_t ColdOffset {};
+
+      // Copies the block in its contiguous layout to Dest, which must hold Size bytes.
+      void CopyContiguous(uint8_t* Dest) const;
     };
 
     // Header that can live at the start of a JIT block.
