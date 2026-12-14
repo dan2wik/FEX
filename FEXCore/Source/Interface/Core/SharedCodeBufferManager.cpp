@@ -158,7 +158,7 @@ SharedCodeBufferManager::SharedCodeBufferManager() {
   }
 }
 
-fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size) {
+fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNewLocked(size_t Size, fextl::shared_ptr<CodeBuffer>& Replaced) {
 #ifndef _WIN32
   // MDWE (Memory-Deny-Write-Execute) is a new Linux 6.3 feature.
   // It's equivalent to systemd's `MemoryDenyWriteExecute` but implemented entirely in the kernel.
@@ -187,32 +187,46 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size) 
     LogMan::Msg::IFmt("CodeBuffer alloc gen={} size={}KiB", Buffer->Generation, Size / 1024);
   }
 
-  Latest = Buffer;
+  Replaced = std::exchange(Latest, Buffer);
+  LatestGeneration.store(Buffer->Generation, std::memory_order_release);
 
   OnCodeBufferAllocated(Buffer);
 
   return Buffer;
 }
 
-fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
+fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest(FEXCore::Core::InternalThreadState* Thread) {
+  fextl::shared_ptr<CodeBuffer> Replaced;
+  auto lk = GuardSignalDeferringSectionWithFallback(LatestMutex, Thread);
   if (!Latest) {
-    AllocateNew(InitialSize);
+    AllocateNewLocked(InitialSize, Replaced);
   }
   return Latest;
 }
 
-fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer() {
+fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer(FEXCore::Core::InternalThreadState* Thread, const CodeBuffer* Full) {
+  fextl::shared_ptr<CodeBuffer> Replaced;
+  auto lk = GuardSignalDeferringSectionWithFallback(LatestMutex, Thread);
   if (!Latest) {
     // Allocate initial CodeBuffer and return it
-    return GetLatest();
+    return AllocateNewLocked(InitialSize, Replaced);
   }
 
-  auto NewCodeBufferSize = GetLatest()->TotalAllocationSize();
-  NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MaxSize);
-  return AllocateNew(NewCodeBufferSize);
+  if (Full && Latest.get() != Full) {
+    // Another thread already replaced the full buffer, so use its replacement instead of allocating a second one.
+    if (LogCodeBuffers) {
+      LogMan::Msg::IFmt("CodeBuffer reuse gen={} for full gen={}", Latest->Generation, Full->Generation);
+    }
+    return Latest;
+  }
+
+  const auto NewCodeBufferSize = std::min<size_t>(Latest->TotalAllocationSize() * 2, MaxSize);
+  return AllocateNewLocked(NewCodeBufferSize, Replaced);
 }
 
-fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartMaximalCodeBuffer() {
-  return AllocateNew(MaxSize);
+fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartMaximalCodeBuffer(FEXCore::Core::InternalThreadState* Thread) {
+  fextl::shared_ptr<CodeBuffer> Replaced;
+  auto lk = GuardSignalDeferringSectionWithFallback(LatestMutex, Thread);
+  return AllocateNewLocked(MaxSize, Replaced);
 }
 } // namespace FEXCore::CPU

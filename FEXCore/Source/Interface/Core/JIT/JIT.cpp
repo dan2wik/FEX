@@ -654,7 +654,8 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
     Ptrs.RDRANDFallback = reinterpret_cast<uint64_t>(RDRANDFallback);
   }
 
-  CurrentCodeBuffer = SharedCodeBuffers.GetLatest();
+  // The constructor may run on the parent of a new thread, so signals are masked instead of deferred.
+  CurrentCodeBuffer = SharedCodeBuffers.GetLatest(nullptr);
   ThreadState->LookupCache->Shared = CurrentCodeBuffer->LookupCache.get();
 }
 

@@ -136,15 +136,41 @@ public:
 
   // Get the CodeBuffer that was most recently allocated.
   // This is the only CodeBuffer that data may be written to.
-  fextl::shared_ptr<CodeBuffer> GetLatest();
+  // Thread must be the calling thread or nullptr; with nullptr, signals are masked while the lock is held.
+  fextl::shared_ptr<CodeBuffer> GetLatest(FEXCore::Core::InternalThreadState* Thread);
 
-  // Allocate a new CodeBuffer with geometric growth up to an internal maximum.
+  // Replace the full buffer Full with a new CodeBuffer with geometric growth up to an internal maximum.
+  // If another thread already replaced Full, the current latest buffer is returned and nothing is allocated.
   // Subsequent calls to GetLatest will point to the returned buffer.
-  fextl::shared_ptr<CodeBuffer> StartLargerCodeBuffer();
+  fextl::shared_ptr<CodeBuffer> StartLargerCodeBuffer(FEXCore::Core::InternalThreadState* Thread, const CodeBuffer* Full);
 
   // Allocate a new CodeBuffer with maximum internal size.
   // Subsequent calls to GetLatest will point to the returned buffer.
-  fextl::shared_ptr<CodeBuffer> StartMaximalCodeBuffer();
+  fextl::shared_ptr<CodeBuffer> StartMaximalCodeBuffer(FEXCore::Core::InternalThreadState* Thread);
+
+  // Lock-free check whether Buffer is still the latest buffer.
+  bool IsLatest(const CodeBuffer& Buffer) const {
+    return Buffer.Generation == LatestGeneration.load(std::memory_order_acquire);
+  }
+
+  // Number of buffers allocated so far, which is also the generation of the latest buffer.
+  uint64_t GetAllocationCount() const {
+    return AllocationCount.load(std::memory_order_relaxed);
+  }
+
+#ifndef _WIN32
+  // Fork handling for the manager lock; called with CodeInvalidationMutex held and before the allocator lock.
+  void LockManagerBeforeFork() {
+    LatestMutex.lock();
+  }
+  void UnlockManagerAfterFork(bool Child) {
+    if (Child) {
+      LatestMutex.StealAndDropActiveLocks();
+    } else {
+      LatestMutex.unlock();
+    }
+  }
+#endif
 
   virtual void OnCodeBufferAllocated(const std::shared_ptr<CodeBuffer>&) {};
 
@@ -164,9 +190,13 @@ public:
   }
 
 private:
+  // Guards Latest; lock order is lookup cache map lock, then this lock.
+  FEXCore::ForkableUniqueMutex LatestMutex;
   fextl::shared_ptr<CodeBuffer> Latest;
+  std::atomic<uint64_t> LatestGeneration {};
 
-  fextl::shared_ptr<CodeBuffer> AllocateNew(size_t Size);
+  // Must be called with LatestMutex held; the replaced buffer is moved to Replaced so it is freed after the unlock.
+  fextl::shared_ptr<CodeBuffer> AllocateNewLocked(size_t Size, fextl::shared_ptr<CodeBuffer>& Replaced);
 
   bool NameJITBuffers {true};
 
