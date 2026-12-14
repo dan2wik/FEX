@@ -191,6 +191,9 @@ public:
       return L1Entry.HostCode;
     }
 
+    // A valid entry for another address in the L1 slot means this miss is a conflict, which the hashed table is for.
+    const bool L1Conflict = L1Entry.GuestCode != 0;
+
     // Try the hashed table, which needs no map lock because callers hold CodeInvalidationMutex shared.
     uintptr_t HostPtr = FindHashEntry(Address);
     if (HostPtr) {
@@ -226,7 +229,7 @@ public:
         // Try L3
         auto Entry = Shared->FindBlock(Address, lk);
         if (Entry) {
-          CacheBlockMapping(Address, *Entry, false, lk);
+          CacheBlockMapping(Address, *Entry, false, L1Conflict, lk);
           HostPtr = Entry->HostCode;
         }
       }
@@ -321,7 +324,7 @@ public:
 
     // There is no need to update L1 or L2, they will get updated on first lookup
     // However, adding to L1 here increases performance
-    CacheBlockMapping(Address, Entry, true, lk);
+    CacheBlockMapping(Address, Entry, true, false, lk);
   }
 
   // Invalidates L1/L2 for a given guest block
@@ -429,7 +432,8 @@ private:
     L1Entry.HostCode = HostCode;
   }
 
-  void CacheBlockMapping(uint64_t Address, const GuestToHostMap::BlockEntry& Entry, bool L1Only, const LookupCacheBaseLockToken& lk) {
+  void CacheBlockMapping(uint64_t Address, const GuestToHostMap::BlockEntry& Entry, bool L1Only, bool FillHash,
+                         const LookupCacheBaseLockToken& lk) {
     for (const auto& CodePage : Entry.CodePages) {
       CachedCodePages[CodePage >> 12].insert(Address);
     }
@@ -437,9 +441,9 @@ private:
     // Do L1
     AddL1Entry(Address, Entry.HostCode);
 
-    // Written only here after CachedCodePages holds the address, and new compiles only refresh an existing entry.
+    // Written only here after CachedCodePages holds the address; new entries only on L1 conflicts, else only a refresh.
     auto& HashEntry = reinterpret_cast<LookupCacheEntry*>(HashPointer)[HashIndex(Address)];
-    if (!L1Only || HashEntry.GuestCode == Address) {
+    if (FillHash || HashEntry.GuestCode == Address) {
       HashEntry.GuestCode = Address;
       HashEntry.HostCode = Entry.HostCode;
     }
@@ -461,7 +465,7 @@ private:
         if (!NewPageBacking) {
           // Couldn't allocate, clear L2 and retry
           ClearL2Cache(lk);
-          CacheBlockMapping(FullAddress, Entry, false, lk);
+          CacheBlockMapping(FullAddress, Entry, false, FillHash, lk);
           return;
         }
         Pointers[Address] = NewPageBacking;
