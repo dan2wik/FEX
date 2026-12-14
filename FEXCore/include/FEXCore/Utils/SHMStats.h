@@ -118,6 +118,7 @@ struct ThreadStats {
   uint64_t AccumulatedHostSignalCount;
   uint64_t AccumulatedGuestSignalCount;
   uint64_t AccumulatedTrapCount;
+  // Disk cache stores dropped because the cache file is full or the lookup bucket is full, not policy rejects.
   uint64_t AccumulatedDiskCacheStoreDropCount;
 };
 
@@ -155,12 +156,6 @@ private:
     if (ThreadState->ThreadStats) {                                 \
       ThreadState->ThreadStats->Stat += value;                      \
     }                                                               \
-  } while (0)
-#define FEXCORE_PROFILE_GAUGE(ThreadState, Stat, value) \
-  do {                                                  \
-    if (ThreadState->ThreadStats) {                     \
-      ThreadState->ThreadStats->Stat = value;           \
-    }                                                   \
   } while (0)
 
 } // namespace FEXCore::SHMStats

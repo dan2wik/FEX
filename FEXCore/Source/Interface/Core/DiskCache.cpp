@@ -1254,6 +1254,7 @@ namespace DiskCache {
         if (!It->second.MoreEntries.get()) {
           It->second.MoreEntries = fextl::make_unique<fextl::multimap<uint64_t, struct IndexEntry>>();
         } else if (It->second.MoreEntries->size() >= LOOKUP_KEY_MAX_BUCKET_DEPTH) {
+          FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedDiskCacheStoreDropCount, 1);
           return false;
         }
         It->second.MoreEntries->insert({GuestFootprint, std::move(NewEntry)});

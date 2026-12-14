@@ -1061,10 +1061,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
         std::span<const uint8_t> GuestCode = GuestCodeCopy;
         const Frontend::Decoder::DecodedBlockInformation* BlockInfo =
           NeedsAddGuestCodeRanges ? Thread->FrontendDecoder->GetDecodedBlockInfo() : nullptr;
-        if (!DiskCache.Store(Thread, Region, GuestRIP, *DiskCacheGuestCodeKey, GuestCode, CompiledCode, Relocations, BlockInfo) &&
-            DiskCache.IsWritingDiskCache()) {
-          FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedDiskCacheStoreDropCount, 1);
-        }
+        DiskCache.Store(Thread, Region, GuestRIP, *DiskCacheGuestCodeKey, GuestCode, CompiledCode, Relocations, BlockInfo);
       }
     }
 
