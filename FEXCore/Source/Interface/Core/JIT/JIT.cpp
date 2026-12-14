@@ -1103,8 +1103,9 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     .RIP = Entry,
     .GuestSize = Size,
     .SpinLockFutex = 0,
-    .SingleInst = SingleInst,
     .OffsetToThunks = ThunksBegin ? static_cast<uint32_t>(JITBlockTailLocation - ThunksBegin) : 0,
+    .SingleInst = SingleInst,
+    ._Pad = {},
   };
 
   // Entries that live after the JITCodeTail.

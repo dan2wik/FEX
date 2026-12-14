@@ -105,15 +105,16 @@ namespace CPU {
       // Shared-code modification spin-loop futex.
       uint32_t SpinLockFutex;
 
-      // If this block represents a single guest instruction.
-      bool SingleInst;
-
       // Distance from the first exit thunk to this tail in the contiguous layout, or 0 without thunks.
       // The thunks and the exit linker veneer fill this range, and they stay right before the tail when moved.
       uint32_t OffsetToThunks;
 
-      uint8_t _Pad[3];
+      // If this block represents a single guest instruction.
+      bool SingleInst;
+
+      uint8_t _Pad[7];
     };
+    static_assert(sizeof(JITCodeTail) == 48, "JITCodeTail must not have implicit padding, it is stored in the DiskCache");
 
     /**
      * @brief Tells this CPUBackend to compile code for the provided IR and DebugData

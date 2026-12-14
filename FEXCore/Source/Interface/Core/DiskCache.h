@@ -266,7 +266,8 @@ namespace DiskCache {
   // Revision 2: smaller DiskCache patchable moves and fewer patched operands.
   // Revision 3: 16-byte exit thunks with a per-unit linker veneer, JITCodeTail::Size covers only the code.
   // Revision 4: exit thunks move to the cold end with the tail, JITCodeTail::OffsetToThunks.
-  static constexpr uint16_t FormatVersion = 0x8000 | (4 << 8) | 53;
+  // Revision 5: JITCodeTail without implicit padding, so no stale bytes are stored.
+  static constexpr uint16_t FormatVersion = 0x8000 | (5 << 8) | 53;
 
   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
 
