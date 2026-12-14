@@ -438,9 +438,12 @@ private:
     AddL1Entry(Address, Entry.HostCode);
 
     // The hashed table is written only here, after CachedCodePages holds the address, so invalidation always reaches it.
+    // New compiles only refresh an existing entry, so threads that never miss L1 do not touch the table's pages.
     auto& HashEntry = reinterpret_cast<LookupCacheEntry*>(HashPointer)[HashIndex(Address)];
-    HashEntry.GuestCode = Address;
-    HashEntry.HostCode = Entry.HostCode;
+    if (!L1Only || HashEntry.GuestCode == Address) {
+      HashEntry.GuestCode = Address;
+      HashEntry.HostCode = Entry.HostCode;
+    }
 
     if (!DisableL2Cache() && !L1Only) {
       // Do ful map
