@@ -191,14 +191,15 @@ bool IsFaultLocation(uint64_t PC) {
 }
 
 #else
+// Like the arm64 versions, these return the number of bytes not copied, so zero is success.
 size_t CopyFromUser(void* Dest, const void* Src, size_t Size) {
   memcpy(Dest, Src, Size);
-  return Size;
+  return 0;
 }
 
 size_t CopyToUser(void* Dest, const void* Src, size_t Size) {
   memcpy(Dest, Src, Size);
-  return Size;
+  return 0;
 }
 
 bool IsStringReadable(const char* Src) {
