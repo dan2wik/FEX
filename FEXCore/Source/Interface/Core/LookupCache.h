@@ -191,9 +191,11 @@ public:
       return L1Entry.HostCode;
     }
 
-    // L2 and L3 need to be locked
-    uintptr_t HostPtr {};
-    {
+    // Try the hashed table, which needs no map lock because callers hold CodeInvalidationMutex shared.
+    uintptr_t HostPtr = FindHashEntry(Address);
+    if (HostPtr) {
+      AddL1Entry(Address, HostPtr);
+    } else {
       std::optional<FEXCore::SHMStats::AccumulationBlock<uint64_t>> LockTime(
         Thread->ThreadStats ? &Thread->ThreadStats->AccumulatedCacheReadLockTime : nullptr);
       auto lk = Shared->AcquireReadLock();
@@ -333,6 +335,13 @@ public:
       // and it hasn't been thoroughly tested
     }
 
+    // Clear both words, since only the owning thread reads the hashed table and never without the mutex.
+    auto& HashEntry = reinterpret_cast<LookupCacheEntry*>(HashPointer)[HashIndex(Address)];
+    if (HashEntry.GuestCode == Address) {
+      HashEntry.GuestCode = 0;
+      HashEntry.HostCode = 0;
+    }
+
     if (!DisableL2Cache()) {
       // Do full map
       Address = Address & (VirtualMemSize - 1);
@@ -351,6 +360,11 @@ public:
       BlockPointers[PageOffset].GuestCode = 0;
       BlockPointers[PageOffset].HostCode = 0;
     }
+  }
+
+  // Index of the hashed table; the shifts separate targets that share the low 20 bits and so collide in L1.
+  static size_t HashIndex(uint64_t Address) {
+    return (Address ^ (Address >> 4) ^ (Address >> 20)) & (HASH_ENTRIES - 1);
   }
 
   // Invalidates all L1/L2 entries for all guest block that intersect the given range
@@ -404,6 +418,11 @@ public:
   }
 
 private:
+  uintptr_t FindHashEntry(uint64_t Address) const {
+    const auto& HashEntry = reinterpret_cast<const LookupCacheEntry*>(HashPointer)[HashIndex(Address)];
+    return HashEntry.GuestCode == Address ? HashEntry.HostCode : 0;
+  }
+
   void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[GuestAddress & L1PointerMask];
     L1Entry.GuestCode = GuestAddress;
@@ -417,6 +436,11 @@ private:
 
     // Do L1
     AddL1Entry(Address, Entry.HostCode);
+
+    // The hashed table is written only here, after CachedCodePages holds the address, so invalidation always reaches it.
+    auto& HashEntry = reinterpret_cast<LookupCacheEntry*>(HashPointer)[HashIndex(Address)];
+    HashEntry.GuestCode = Address;
+    HashEntry.HostCode = Entry.HostCode;
 
     if (!DisableL2Cache() && !L1Only) {
       // Do ful map
@@ -473,6 +497,9 @@ private:
   uintptr_t L1Pointer;
   uintptr_t L1PointerMask;
 
+  // Per-thread direct-mapped table of guest to host entries, in its own mapping apart from the L2 page memory.
+  uintptr_t HashPointer;
+
   size_t TotalCacheSize;
 
   // Start with 8k entries in L1 to give 128KB of L1 cache to each thread.
@@ -483,6 +510,9 @@ private:
   constexpr static size_t CODE_SIZE = 128 * 1024 * 1024;
   constexpr static size_t SIZE_PER_PAGE = FEXCore::Utils::FEX_PAGE_SIZE * sizeof(LookupCacheEntry);
   constexpr static size_t MAX_L1_SIZE = MAX_L1_ENTRIES * sizeof(LookupCacheEntry);
+
+  constexpr static size_t HASH_ENTRIES = 64 * 1024; // Must be a power of 2
+  constexpr static size_t HASH_SIZE = HASH_ENTRIES * sizeof(LookupCacheEntry);
 
   size_t AllocateOffset {};
 

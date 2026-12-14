@@ -61,6 +61,13 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
 
   VirtualMemSize = ctx->Config.VirtualMemSize;
 
+  // The hashed table gets its own mapping so that clearing L2 page memory never touches it.
+  HashPointer = reinterpret_cast<uintptr_t>(FEXCore::Allocator::VirtualAlloc(HASH_SIZE, false, false));
+  LOGMAN_THROW_A_FMT(HashPointer != -1ULL, "Failed to allocate HashPointer");
+  FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<const void*>(HashPointer), HASH_SIZE, FEXCore::Allocator::THPControl::Disable);
+  FEXCore::Allocator::VirtualName("FEXMem_Lookup_Hash", reinterpret_cast<void*>(HashPointer), HASH_SIZE);
+  CTX->SyscallHandler->MarkOvercommitRange(HashPointer, HASH_SIZE);
+
   if (DynamicL1Cache()) {
     // Start at minimum size when dynamic.
     L1PointerMask = MIN_L1_ENTRIES - 1;
@@ -73,6 +80,8 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
 LookupCache::~LookupCache() {
   FEXCore::Allocator::VirtualFree(reinterpret_cast<void*>(PagePointer), TotalCacheSize);
   ctx->SyscallHandler->UnmarkOvercommitRange(PagePointer, TotalCacheSize);
+  FEXCore::Allocator::VirtualFree(reinterpret_cast<void*>(HashPointer), HASH_SIZE);
+  ctx->SyscallHandler->UnmarkOvercommitRange(HashPointer, HASH_SIZE);
 
   // No need to free BlockLinks map.
   // These will get freed when their memory allocators are deallocated.
@@ -90,6 +99,7 @@ void LookupCache::ClearThreadLocalCaches(const LookupCacheWriteLockToken&) {
   // TODO: Preserve code cache entries?
   // Clear L1 and L2 by clearing the full cache.
   FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer), TotalCacheSize, false);
+  FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(HashPointer), HASH_SIZE, false);
 
   // TODO: Rename this member to avoid confusion with code caching
   CachedCodePages.clear();
