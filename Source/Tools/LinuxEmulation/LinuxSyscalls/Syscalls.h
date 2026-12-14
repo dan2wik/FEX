@@ -260,9 +260,10 @@ public:
   void TrackMprotect(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t len, int prot);
   void TrackMadvise(FEXCore::Core::InternalThreadState* Thread, uintptr_t Base, uintptr_t Size, int advice);
 
-  void InvalidateCodeRangeIfNecessary(FEXCore::Core::InternalThreadState* Thread, uint64_t Base, uint64_t Length, bool CheckPendingVMAResources) {
+  void InvalidateCodeRangeIfNecessary(FEXCore::Core::InternalThreadState* Thread, uint64_t Base, uint64_t Length, bool CheckPendingVMAResources,
+                                      ThreadManager::InvalidationCause Cause = ThreadManager::InvalidationCause::Other) {
     if (SMCChecks != FEXCore::Config::CONFIG_SMC_NONE) {
-      TM.InvalidateGuestCodeRange(Thread, Base, Length);
+      TM.InvalidateGuestCodeRange(Thread, Base, Length, Cause);
     }
     if (CheckPendingVMAResources && Thread) {
       auto lk = FEXCore::GuardSignalDeferringSection(VMATracking.Mutex, Thread);
@@ -276,12 +277,12 @@ public:
       if (OldAddress != NewAddress) {
         if (OldSize != 0) {
           // This also handles the MREMAP_DONTUNMAP case
-          TM.InvalidateGuestCodeRange(Thread, OldAddress, OldSize);
+          TM.InvalidateGuestCodeRange(Thread, OldAddress, OldSize, ThreadManager::InvalidationCause::Map);
         }
       } else {
         // If mapping shrunk, flush the unmapped region
         if (OldSize > NewSize) {
-          TM.InvalidateGuestCodeRange(Thread, OldAddress + NewSize, OldSize - NewSize);
+          TM.InvalidateGuestCodeRange(Thread, OldAddress + NewSize, OldSize - NewSize, ThreadManager::InvalidationCause::Map);
         }
       }
     }

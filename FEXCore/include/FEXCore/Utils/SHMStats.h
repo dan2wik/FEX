@@ -80,10 +80,50 @@ struct ThreadStats {
   uint64_t AccumulatedInvalidationCount;
   uint64_t AccumulatedInvalidationTime;
   uint64_t AccumulatedCallRetFlushCount;
+
+  // Code buffer and lookup diagnostics. Counters are per thread; the two gauges hold the latest value.
+  // Lookup calls by caller: CompileBlock entry, block linker, and the race re-check inside a compile.
+  uint64_t AccumulatedDispatchMissCount;
+  uint64_t AccumulatedLinkLookupCount;
+  uint64_t AccumulatedLinkCompileCount;
+  uint64_t AccumulatedCompileRecheckCount;
+  // L3 hits, split into blocks this thread had in L1 before (refetch) and blocks with no code pages (unknown).
+  uint64_t AccumulatedL3HitCount;
+  uint64_t AccumulatedL1RefetchCount;
+  uint64_t AccumulatedL1NoPagesCount;
+  // Cycles of real compiles, of contended CodeInvalidationMutex waits in CompileBlock, and of the block linker.
+  uint64_t AccumulatedCompileTime;
+  uint64_t AccumulatedInvalidationMutexWaitTime;
+  uint64_t AccumulatedLinkTime;
+  // Code buffer replacements started by this thread, and lazy moves to a buffer another thread started.
+  uint64_t AccumulatedCodeBufferFullCount;
+  uint64_t AccumulatedCodeBufferSwitchCount;
+  // Gauge: generation of the code buffer this thread used at its last lookup miss.
+  uint64_t CodeBufferGeneration;
+  // Bytes placed in the code buffer from the hot and the cold end (compiles and disk cache loads).
+  uint64_t AccumulatedCodeBytesHot;
+  uint64_t AccumulatedCodeBytesCold;
+  uint64_t AccumulatedL1WipeCount;
+  uint64_t AccumulatedL1GrowCount;
+  uint64_t AccumulatedL1ShrinkCount;
+  // Gauge: L1 lookup cache entries at the last lookup miss.
+  uint64_t L1Entries;
+  // Compiles of a guest entry that was compiled before (only with FEX_TRACKRECOMPILES=1).
+  uint64_t AccumulatedRecompiledCount;
+  // Invalidations that removed translated code, in total and by cause.
+  uint64_t AccumulatedInvalidationWithCodeCount;
+  uint64_t AccumulatedInvalidationMapCount;
+  uint64_t AccumulatedInvalidationUnmapCount;
+  uint64_t AccumulatedInvalidationProtectCount;
+  uint64_t AccumulatedHostSignalCount;
+  uint64_t AccumulatedGuestSignalCount;
+  uint64_t AccumulatedTrapCount;
+  uint64_t AccumulatedDiskCacheStoreDropCount;
 };
 
 // Ensure 16-byte alignment to take advantage of ARM single-copy atomicity.
 static_assert(sizeof(ThreadStats) % 16 == 0, "Needs to be 16-byte aligned!");
+static_assert(sizeof(ThreadStats) == 352, "Update the fexstats.py field list when the layout changes");
 
 template<typename T, size_t FlatOffset = 0>
 class AccumulationBlock final {
@@ -115,6 +155,12 @@ private:
     if (ThreadState->ThreadStats) {                                 \
       ThreadState->ThreadStats->Stat += value;                      \
     }                                                               \
+  } while (0)
+#define FEXCORE_PROFILE_GAUGE(ThreadState, Stat, value) \
+  do {                                                  \
+    if (ThreadState->ThreadStats) {                     \
+      ThreadState->ThreadStats->Stat = value;           \
+    }                                                   \
   } while (0)
 
 } // namespace FEXCore::SHMStats

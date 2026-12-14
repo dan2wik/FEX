@@ -17,6 +17,7 @@
 #include <FEXCore/fextl/memory.h>
 #include <FEXCore/fextl/set.h>
 #include <FEXCore/fextl/string.h>
+#include <FEXCore/fextl/robin_set.h>
 #include <FEXCore/fextl/unordered_map.h>
 #include <FEXCore/fextl/vector.h>
 
@@ -519,5 +520,11 @@ private:
 
   std::mutex CodeBufferListLock;
   fextl::vector<std::weak_ptr<CPU::CodeBuffer>> CodeBufferList;
+
+  // FEX_TRACKRECOMPILES=1: every guest entry ever compiled, kept across code buffer flushes.
+  // Only used inside the CodeInvalidationMutex shared section of CompileBlock, which defers signals and excludes fork.
+  bool TrackRecompiles {};
+  std::mutex CompiledRIPsLock;
+  fextl::robin_set<uint64_t> CompiledRIPs;
 };
 } // namespace FEXCore::Context

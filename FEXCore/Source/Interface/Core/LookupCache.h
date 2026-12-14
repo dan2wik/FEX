@@ -46,6 +46,9 @@ private:
 struct GuestToHostMap {
   FEXCore::Utils::WritePriorityMutex::Mutex Lock {};
 
+  // Generation of the code buffer that owns this map, for the live stats.
+  uint64_t Generation {};
+
   [[nodiscard]]
   LookupCacheWriteLockToken AcquireWriteLock() {
     return LookupCacheWriteLockToken {Lock};
@@ -174,7 +177,10 @@ public:
     uintptr_t GuestCode;
   };
 
-  LookupCache(FEXCore::Context::ContextImpl* CTX);
+  // Which FindBlock call site a lookup comes from, for the live stats.
+  enum class LookupCaller { Dispatch, Link, Recheck };
+
+  LookupCache(FEXCore::Context::ContextImpl* CTX, FEXCore::Core::InternalThreadState* Owner = nullptr);
   ~LookupCache();
 
   // Swaps out the underlying GuestToHostMap and clears all associated caches.
@@ -184,7 +190,16 @@ public:
     Shared = &NewMap;
   }
 
-  uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
+  uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, LookupCaller Caller) {
+    if (Thread->ThreadStats) {
+      auto Stats = Thread->ThreadStats;
+      switch (Caller) {
+      case LookupCaller::Dispatch: ++Stats->AccumulatedDispatchMissCount; break;
+      case LookupCaller::Link: ++Stats->AccumulatedLinkLookupCount; break;
+      case LookupCaller::Recheck: ++Stats->AccumulatedCompileRecheckCount; break;
+      }
+    }
+
     // Try L1, no lock needed
     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
     if (L1Entry.GuestCode == Address) {
@@ -224,8 +239,14 @@ public:
         // Try L3
         auto Entry = Shared->FindBlock(Address, lk);
         if (Entry) {
-          CacheBlockMapping(Address, *Entry, false, lk);
+          const auto Seen = CacheBlockMapping(Address, *Entry, false, lk);
           HostPtr = Entry->HostCode;
+          if (Thread->ThreadStats) {
+            auto Stats = Thread->ThreadStats;
+            ++Stats->AccumulatedL3HitCount;
+            Stats->AccumulatedL1RefetchCount += Seen == SeenBefore::Yes;
+            Stats->AccumulatedL1NoPagesCount += Seen == SeenBefore::Unknown;
+          }
         }
       }
     }
@@ -234,7 +255,12 @@ public:
       UpdateDynamicL1Stats(Thread, Address, HostPtr);
     }
 
-    FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedCacheMissCount, 1);
+    if (Thread->ThreadStats) {
+      auto Stats = Thread->ThreadStats;
+      ++Stats->AccumulatedCacheMissCount;
+      Stats->CodeBufferGeneration = Shared->Generation;
+      Stats->L1Entries = L1PointerMask + 1;
+    }
 
     return HostPtr;
   }
@@ -258,6 +284,8 @@ public:
 
           CurrentL1Entries <<= 1;
           L1PointerMask = CurrentL1Entries - 1;
+          FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedL1GrowCount, 1);
+          FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedL1WipeCount, 1);
 
           // Update the thread's L1 pointer mask to increase how much cache it uses.
           // Since we're in C-code, this is safe to update here.
@@ -270,6 +298,7 @@ public:
         if (CurrentL1Entries > MIN_L1_ENTRIES) {
           CurrentL1Entries >>= 1;
           L1PointerMask = CurrentL1Entries - 1;
+          FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedL1ShrinkCount, 1);
 
           // Madvise the entries that we are dropping. Gives the memory back to the OS.
           LookupCacheEntry* FirstZeroL1Entry = &reinterpret_cast<LookupCacheEntry*>(L1Pointer)[CurrentL1Entries];
@@ -410,9 +439,15 @@ private:
     L1Entry.HostCode = HostCode;
   }
 
-  void CacheBlockMapping(uint64_t Address, const GuestToHostMap::BlockEntry& Entry, bool L1Only, const LookupCacheBaseLockToken& lk) {
+  enum class SeenBefore { No, Yes, Unknown };
+
+  // Returns whether this thread had cached the address before, which tells a refetch from a first touch.
+  SeenBefore CacheBlockMapping(uint64_t Address, const GuestToHostMap::BlockEntry& Entry, bool L1Only, const LookupCacheBaseLockToken& lk) {
+    SeenBefore Seen = Entry.CodePages.empty() ? SeenBefore::Unknown : SeenBefore::Yes;
     for (const auto& CodePage : Entry.CodePages) {
-      CachedCodePages[CodePage >> 12].insert(Address);
+      if (CachedCodePages[CodePage >> 12].insert(Address).second) {
+        Seen = SeenBefore::No;
+      }
     }
 
     // Do L1
@@ -436,7 +471,7 @@ private:
           // Couldn't allocate, clear L2 and retry
           ClearL2Cache(lk);
           CacheBlockMapping(FullAddress, Entry, false, lk);
-          return;
+          return Seen;
         }
         Pointers[Address] = NewPageBacking;
         LocalPagePointer = NewPageBacking;
@@ -449,6 +484,7 @@ private:
       BlockPointers[PageOffset].GuestCode = FullAddress;
       BlockPointers[PageOffset].HostCode = Entry.HostCode;
     }
+    return Seen;
   }
 
   uintptr_t AllocateBackingForPage() {
@@ -487,6 +523,8 @@ private:
   size_t AllocateOffset {};
 
   FEXCore::Context::ContextImpl* ctx;
+  // Thread whose live stats count the L1 wipes; may be null.
+  FEXCore::Core::InternalThreadState* Owner;
   uint64_t VirtualMemSize {};
 
   size_t CurrentL1Entries = MIN_L1_ENTRIES;

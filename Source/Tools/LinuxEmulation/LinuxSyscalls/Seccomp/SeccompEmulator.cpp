@@ -16,6 +16,7 @@ $end_info$
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/fextl/fmt.h>
 #include <FEXCore/Utils/LogManager.h>
+#include <FEXCore/Utils/SHMStats.h>
 #include <FEXHeaderUtils/Syscalls.h>
 
 #include <fcntl.h>
@@ -341,6 +342,7 @@ void SeccompEmulator::QueueTrapSignal(FEX::HLE::ThreadStateObject* Thread, int C
   Info.si_arch = Arch;
 
   Thread->SeccompTrapRIP = PostSyscallRIP;
+  FEXCORE_PROFILE_INSTANT_INCREMENT(Thread->Thread, AccumulatedTrapCount, 1);
 
   // Linux raises the trap with force_sig_info(): a SIGSYS the thread blocks or ignores is reset to SIG_DFL and
   // unblocked, so the process dies from it rather than continuing with the signal pending.

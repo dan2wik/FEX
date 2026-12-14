@@ -12,6 +12,7 @@
 #include <FEXCore/fextl/string.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/FaultSafeRead.h>
+#include <FEXCore/Utils/SHMStats.h>
 #include <FEXCore/Utils/File.h>
 #include <FEXCore/Utils/FileUtils.h>
 #include <FEXCore/Utils/LogManager.h>
@@ -1283,6 +1284,7 @@ namespace DiskCache {
 
     if (RWCacheDB->Full()) {
       StoreDisk = false;
+      FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedDiskCacheStoreDropCount, 1);
     }
 
     // hand the rest off to the writer thread
