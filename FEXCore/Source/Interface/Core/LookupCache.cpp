@@ -21,8 +21,9 @@ GuestToHostMap::GuestToHostMap()
   BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
 }
 
-LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
-  : ctx {CTX} {
+LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX, FEXCore::Core::InternalThreadState* Owner)
+  : ctx {CTX}
+  , Owner {Owner} {
 
   TotalCacheSize = ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE + MAX_L1_SIZE;
 
@@ -93,6 +94,10 @@ void LookupCache::ClearThreadLocalCaches(const LookupCacheWriteLockToken&) {
 
   // TODO: Rename this member to avoid confusion with code caching
   CachedCodePages.clear();
+
+  if (Owner && Owner->ThreadStats) {
+    ++Owner->ThreadStats->AccumulatedL1WipeCount;
+  }
 }
 
 void LookupCache::ClearCache(const LookupCacheWriteLockToken& lk) {

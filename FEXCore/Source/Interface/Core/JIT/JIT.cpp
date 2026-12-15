@@ -529,6 +529,7 @@ static void DirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record, 
 
 uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record) {
   auto Thread = Frame->Thread;
+  FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedLinkTime);
   bool TFSet = Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC];
   uintptr_t HostCode {};
   auto GuestRip = Record->GuestRIP;
@@ -542,9 +543,10 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
       // Guard the LookupCache lock with the code invalidation mutex, to avoid issues with forking
       auto lk_inval =
         GuardSignalDeferringSection<std::shared_lock>(static_cast<Context::ContextImpl*>(Thread->CTX)->CodeInvalidationMutex, Thread);
-      HostCode = Thread->LookupCache->FindBlock(Thread, GuestRip);
+      HostCode = Thread->LookupCache->FindBlock(Thread, GuestRip, LookupCache::LookupCaller::Link);
     }
     if (!HostCode) {
+      FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedLinkCompileCount, 1);
       // Hold a reference to the code buffer, to avoid linking unmapped code if compilation triggers a recreation.
       auto CodeBuffer = static_cast<Arm64JITCore*>(Thread->CPUBackend.get())->CurrentCodeBuffer;
       HostCode = static_cast<Context::ContextImpl*>(Thread->CTX)->CompileBlock(Frame, GuestRip, 0);
@@ -814,9 +816,21 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
                                                                                                "doesn't match up!\n");
   // Bring CodeBuffer up to date
   if (auto Prev = CheckCodeBufferUpdate()) {
+    FEXCORE_PROFILE_INSTANT_INCREMENT(ThreadState, AccumulatedCodeBufferSwitchCount, 1);
     Allocator::VirtualDontNeed(ThreadState->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
     auto lk = ThreadState->LookupCache->AcquireWriteLock();
     ThreadState->LookupCache->ChangeGuestToHostMapping(*Prev, *CurrentCodeBuffer->LookupCache, lk);
+  }
+
+  // A unit larger than the biggest buffer would make the loop below retry forever, also in builds without asserts.
+  const size_t Requested = AlignUp(Size, 16) + AlignUp(ColdSize, 16);
+  if (Requested > SharedCodeBuffers.MaxUsableSize()) {
+    ERROR_AND_DIE_FMT("JIT unit of {} bytes does not fit a code buffer of {} bytes", Requested, SharedCodeBuffers.MaxUsableSize());
+  }
+
+  // Debug option FEX_FORCEFLUSHEVERYN: start a new buffer before every Nth placement.
+  if (SharedCodeBuffers.ShouldForceFlush()) {
+    CTX->ClearCodeCache(ThreadState);
   }
 
   // Attempt to allocate a buffer from the SharedCodeBuffers.
@@ -846,6 +860,8 @@ CPUBackend::CompiledCode Arm64JITCore::PlaceBlockInCodeBuffer(const uint8_t* Blo
   const size_t ColdSize = Split ? Size - TailOffset : 0;
 
   auto AllocatedInfo = AllocateCodeBufferInSharedCache(HotSize, ColdSize);
+  FEXCORE_PROFILE_INSTANT_INCREMENT(ThreadState, AccumulatedCodeBytesHot, AlignUp(HotSize, 16));
+  FEXCORE_PROFILE_INSTANT_INCREMENT(ThreadState, AccumulatedCodeBytesCold, AlignUp(ColdSize, 16));
   // NOTE: 16-byte alignment of the new cursor offset must be preserved for block linking records
   LOGMAN_THROW_A_FMT((reinterpret_cast<uintptr_t>(AllocatedInfo.BufferAllocationOffset) % 16) == 0, "Allocated buffer wasn't 16B "
                                                                                                     "aligned?");

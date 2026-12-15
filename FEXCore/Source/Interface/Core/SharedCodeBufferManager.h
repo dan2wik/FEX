@@ -12,6 +12,7 @@ $end_info$
 #include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/Utils/TypeDefines.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -23,6 +24,9 @@ struct GuestToHostMap;
 namespace FEXCore::CPU {
 struct CodeBuffer {
   fextl::unique_ptr<GuestToHostMap> LookupCache;
+
+  // Allocation order of this buffer in the process, starting at 1.
+  uint64_t Generation {};
 
   CodeBuffer(size_t Size, bool ShouldBeNamed);
   CodeBuffer(const CodeBuffer&) = delete;
@@ -144,6 +148,22 @@ public:
   fextl::shared_ptr<CodeBuffer> StartMaximalCodeBuffer();
 
   virtual void OnCodeBufferAllocated(const std::shared_ptr<CodeBuffer>&) {};
+
+  // Largest number of bytes one placement may request; a larger unit can never fit.
+  size_t MaxUsableSize() const;
+
+  // Returns true when the debug option FEX_FORCEFLUSHEVERYN asks for a new buffer before this placement.
+  bool ShouldForceFlush() {
+    return ForceFlushEveryN && (PlacementCount.fetch_add(1, std::memory_order_relaxed) + 1) % ForceFlushEveryN == 0;
+  }
+
+protected:
+  // Debug options read from the environment only, so the disk cache config hash does not change.
+  size_t InitialCodeSize;
+  size_t MaxCodeSize;
+  uint64_t ForceFlushEveryN {};
+  std::atomic<uint64_t> PlacementCount {};
+  std::atomic<uint64_t> GenerationCounter {};
 
 private:
   fextl::shared_ptr<CodeBuffer> Latest;

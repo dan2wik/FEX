@@ -7,6 +7,9 @@
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
 
+#include <algorithm>
+#include <cstdlib>
+
 #ifndef _WIN32
 #include <FEXCore/Utils/PrctlUtils.h>
 #endif
@@ -137,6 +140,33 @@ SharedCodeBufferManager::SharedCodeBufferManager() {
   // `perf top` prefers VMA names over the JIT symbols file for some reason.
   // Breaks memory tracking when naming is enabled, but it's a debug feature so it isn't expected to be enabled by default.
   NameJITBuffers = !(GlobalJITNaming || LibraryJITNaming || BlockJITNaming);
+
+  // Sizes in MiB; 0 keeps the built-in value, others are rounded up to 2 MiB and limited to MAX_CODE_SIZE.
+  const auto ReadSizeMB = [](const char* Name, size_t Default) -> size_t {
+    const char* Value = getenv(Name);
+    const uint64_t MB = Value ? strtoull(Value, nullptr, 0) : 0;
+    if (MB == 0) {
+      return Default;
+    }
+    return std::clamp<size_t>(AlignUp(MB * 1024 * 1024, HUGE_PAGE_SIZE), HUGE_PAGE_SIZE, MAX_CODE_SIZE);
+  };
+  MaxCodeSize = ReadSizeMB("FEX_MAXCODEBUFFERSIZEMB", MAX_CODE_SIZE);
+  InitialCodeSize = std::min(ReadSizeMB("FEX_INITIALCODEBUFFERSIZEMB", INITIAL_CODE_SIZE), MaxCodeSize);
+  if (const char* Value = getenv("FEX_FORCEFLUSHEVERYN")) {
+    ForceFlushEveryN = strtoull(Value, nullptr, 0);
+  }
+  if (MaxCodeSize != MAX_CODE_SIZE || InitialCodeSize != INITIAL_CODE_SIZE || ForceFlushEveryN) {
+    LogMan::Msg::IFmt("Code buffer debug options: initial {} MiB, max {} MiB, force flush every {} placements", InitialCodeSize >> 20,
+                      MaxCodeSize >> 20, ForceFlushEveryN);
+  }
+}
+
+size_t SharedCodeBufferManager::MaxUsableSize() const {
+#ifndef _WIN32
+  return MaxCodeSize;
+#else
+  return MaxCodeSize - FEXCore::Utils::FEX_PAGE_SIZE;
+#endif
 }
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size) {
@@ -164,6 +194,10 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size) 
 
   auto Buffer = fextl::make_shared<CodeBuffer>(Size, NameJITBuffers);
 
+  // Set before the buffer is published, so no thread can see generation 0.
+  Buffer->Generation = GenerationCounter.fetch_add(1, std::memory_order_relaxed) + 1;
+  Buffer->LookupCache->Generation = Buffer->Generation;
+
   Latest = Buffer;
 
   OnCodeBufferAllocated(Buffer);
@@ -173,7 +207,7 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size) 
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
   if (!Latest) {
-    AllocateNew(INITIAL_CODE_SIZE);
+    AllocateNew(InitialCodeSize);
   }
   return Latest;
 }
@@ -185,11 +219,11 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer() {
   }
 
   auto NewCodeBufferSize = GetLatest()->TotalAllocationSize();
-  NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MAX_CODE_SIZE);
+  NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MaxCodeSize);
   return AllocateNew(NewCodeBufferSize);
 }
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartMaximalCodeBuffer() {
-  return AllocateNew(MAX_CODE_SIZE);
+  return AllocateNew(MaxCodeSize);
 }
 } // namespace FEXCore::CPU

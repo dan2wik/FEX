@@ -261,8 +261,12 @@ public:
     ++IdleWaitRefCount;
   }
 
-  void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* CallingThread, uint64_t Start, uint64_t Length) {
-    InvalidationStats Stats(CallingThread);
+  // Cause of a code-range invalidation, for the live stats.
+  enum class InvalidationCause { Other, Map, Unmap, Protect };
+
+  void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* CallingThread, uint64_t Start, uint64_t Length,
+                                InvalidationCause Cause = InvalidationCause::Other) {
+    InvalidationStats Stats(CallingThread, Cause);
     std::lock_guard lk(ThreadCreationMutex);
 
     // Potential deferred since Thread might not be valid.
@@ -270,6 +274,7 @@ public:
     // To be more optimal the frontend should provide this code with a valid Thread object earlier.
     auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSectionWithFallback(CTX->GetCodeInvalidationMutex(), CallingThread);
     const bool HadCode = CTX->InvalidateCodeBuffersCodeRange(Start, Length);
+    Stats.HadCode = HadCode;
     if (HadCode) {
       for (auto& Thread : Threads) {
         CTX->InvalidateThreadCachedCodeRange(Thread->Thread, Start, Length, true);
@@ -283,15 +288,16 @@ public:
   }
 
   void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* CallingThread, uint64_t Start, uint64_t Length,
-                                FEXCore::Context::CodeRangeInvalidationFn after_callback) {
-    InvalidationStats Stats(CallingThread);
+                                FEXCore::Context::CodeRangeInvalidationFn after_callback, InvalidationCause Cause = InvalidationCause::Other) {
+    InvalidationStats Stats(CallingThread, Cause);
     std::lock_guard lk(ThreadCreationMutex);
 
     // Potential deferred since Thread might not be valid.
     // Thread object isn't valid very early in frontend's initialization.
     // To be more optimal the frontend should provide this code with a valid Thread object earlier.
     auto CodeInvalidationlk = FEXCore::GuardSignalDeferringSectionWithFallback(CTX->GetCodeInvalidationMutex(), CallingThread);
-    if (CTX->InvalidateCodeBuffersCodeRange(Start, Length)) {
+    Stats.HadCode = CTX->InvalidateCodeBuffersCodeRange(Start, Length);
+    if (Stats.HadCode) {
       for (auto& Thread : Threads) {
         CTX->InvalidateThreadCachedCodeRange(Thread->Thread, Start, Length, true);
       }
@@ -310,17 +316,27 @@ public:
 private:
   // Accounts one code-range invalidation (count and cycles) to the calling thread's live stats.
   struct InvalidationStats {
-    explicit InvalidationStats(FEXCore::Core::InternalThreadState* Thread)
+    InvalidationStats(FEXCore::Core::InternalThreadState* Thread, InvalidationCause Cause)
       : Thread {Thread}
-      , Begin {Thread && Thread->ThreadStats ? FEXCore::SHMStats::GetCycleCounter() : 0} {}
+      , Begin {Thread && Thread->ThreadStats ? FEXCore::SHMStats::GetCycleCounter() : 0}
+      , Cause {Cause} {}
     ~InvalidationStats() {
       if (Thread && Thread->ThreadStats) {
-        Thread->ThreadStats->AccumulatedInvalidationCount += 1;
-        Thread->ThreadStats->AccumulatedInvalidationTime += FEXCore::SHMStats::GetCycleCounter() - Begin;
+        auto Stats = Thread->ThreadStats;
+        Stats->AccumulatedInvalidationCount += 1;
+        Stats->AccumulatedInvalidationTime += FEXCore::SHMStats::GetCycleCounter() - Begin;
+        if (HadCode) {
+          Stats->AccumulatedInvalidationWithCodeCount += 1;
+          Stats->AccumulatedInvalidationMapCount += Cause == InvalidationCause::Map;
+          Stats->AccumulatedInvalidationUnmapCount += Cause == InvalidationCause::Unmap;
+          Stats->AccumulatedInvalidationProtectCount += Cause == InvalidationCause::Protect;
+        }
       }
     }
     FEXCore::Core::InternalThreadState* Thread;
     uint64_t Begin;
+    InvalidationCause Cause;
+    bool HadCode {};
   };
 
   StatAlloc Stat;

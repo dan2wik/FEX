@@ -84,6 +84,10 @@ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
   : HostFeatures {Features}
   , CPUID {this}
   , CodeCache {*this} {
+  if (const char* Track = getenv("FEX_TRACKRECOMPILES")) {
+    TrackRecompiles = Track[0] == '1';
+  }
+
   if (!Config.Is64BitMode()) {
     // When operating in 32-bit mode, the virtual memory we care about is only the lower 32-bits.
     Config.VirtualMemSize = 1ULL << 32;
@@ -405,7 +409,7 @@ void ContextImpl::ExecuteThread(FEXCore::Core::InternalThreadState* Thread) {
 void ContextImpl::InitializeCompiler(FEXCore::Core::InternalThreadState* Thread) {
   Thread->OpDispatcher = fextl::make_unique<FEXCore::IR::OpDispatchBuilder>(this, Thread);
   Thread->OpDispatcher->SetMultiblock(Config.Multiblock);
-  Thread->LookupCache = fextl::make_unique<FEXCore::LookupCache>(this);
+  Thread->LookupCache = fextl::make_unique<FEXCore::LookupCache>(this, Thread);
   Thread->FrontendDecoder = fextl::make_unique<FEXCore::Frontend::Decoder>(Thread);
   Thread->PassManager = fextl::make_unique<FEXCore::IR::PassManager>(this);
 
@@ -506,6 +510,7 @@ void ContextImpl::ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, boo
 
   if (NewCodeBuffer) {
     // Allocate new CodeBuffer + L3 LookupCache and clear L1+L2 caches
+    FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedCodeBufferFullCount, 1);
     Thread->CPUBackend->ClearCache();
   } else {
     // Clear L1+L2 cache of this thread, and clear L3 cache across any threads using it
@@ -835,7 +840,7 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
   // but this would increase lock contention. Redundant frontend runs aren't
   // as expensive and are easily reverted.
   if (MaxInst != 1) {
-    if (auto Block = Thread->LookupCache->FindBlock(Thread, GuestRIP)) {
+    if (auto Block = Thread->LookupCache->FindBlock(Thread, GuestRIP, LookupCache::LookupCaller::Recheck)) {
       // Raced to compile, release the OpDispatcher IR.
       Thread->OpDispatcher->DelayedDisownBuffer();
       Thread->FrontendDecoder->ValidateDisownedOrFree();
@@ -869,6 +874,15 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
   };
 }
 
+#ifndef _WIN32
+// A shared lock that is only tried at construction, so the caller can time a contended wait.
+template<typename MutexType>
+struct SharedTryLock : public std::shared_lock<MutexType> {
+  explicit SharedTryLock(MutexType& Mutex)
+    : std::shared_lock<MutexType>(Mutex, std::try_to_lock) {}
+};
+#endif
+
 uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {
   if constexpr (BLOCK_DEBUGGING) {
     // Block debugging logic is hand-written and needs to be handled with care.
@@ -888,11 +902,20 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
   static_cast<ContextImpl*>(Thread->CTX)->SyscallHandler->PreCompile();
 
   // Invalidate might take a unique lock on this, to guarantee that during invalidation no code gets compiled
+#ifndef _WIN32
+  // The lock is tried first so that only a contended wait reads the cycle counter.
+  auto lk = GuardSignalDeferringSection<SharedTryLock>(CodeInvalidationMutex, Thread);
+  if (!lk.lock.owns_lock()) {
+    FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedInvalidationMutexWaitTime);
+    lk.lock.lock();
+  }
+#else
   auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
+#endif
 
   // Is the code in the cache?
   // The backends only check L1 and L2, not L3
-  if (auto HostCode = Thread->LookupCache->FindBlock(Thread, GuestRIP)) {
+  if (auto HostCode = Thread->LookupCache->FindBlock(Thread, GuestRIP, LookupCache::LookupCaller::Dispatch)) {
     return HostCode;
   }
 
@@ -941,6 +964,14 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
 
   // Accumulate a JIT count now, as even if another thread raced us, it should count as a compile.
   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITCount, 1);
+  FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedCompileTime);
+
+  if (TrackRecompiles) {
+    std::scoped_lock RIPLock {CompiledRIPsLock};
+    if (!CompiledRIPs.insert(GuestRIP).second) {
+      FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedRecompiledCount, 1);
+    }
+  }
 
   auto [CompiledCode, DebugData, StartAddr, Length, NeedsAddGuestCodeRanges] = CompileCode(Thread, GuestRIP, MaxInst);
   auto CodePtr = CompiledCode.EntryPoints[GuestRIP];

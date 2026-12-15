@@ -63,6 +63,7 @@ static void SignalHandlerThunk(int Signal, siginfo_t* Info, void* UContext) {
   ucontext_t* _context = (ucontext_t*)UContext;
   auto ThreadObject = GetThreadFromAltStack(_context->uc_stack);
   FEXCORE_PROFILE_ACCUMULATION(ThreadObject->Thread, AccumulatedSignalTime);
+  FEXCORE_PROFILE_INSTANT_INCREMENT(ThreadObject->Thread, AccumulatedHostSignalCount, 1);
   ThreadObject->SignalInfo.Delegator->HandleSignal(ThreadObject, Signal, Info, UContext);
 }
 
@@ -374,6 +375,7 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
 bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadState* Thread, int Signal, void* info, void* ucontext,
                                                   GuestSigAction* GuestAction, stack_t* GuestStack) {
   auto ThreadObject = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread);
+  FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedGuestSignalCount, 1);
 
   // The synchronous SIGSYS of a trapped syscall is raised from the C++ half of the syscall handler. Those frames are never
   // resumed: rt_sigreturn of a trap frame always goes back to the dispatcher at the stack level the guest code ran at
