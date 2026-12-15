@@ -901,7 +901,6 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
 
   auto Thread = Frame->Thread;
   FEXCORE_PROFILE_SCOPED("CompileBlock");
-  FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedJITTime);
 
   static_cast<ContextImpl*>(Thread->CTX)->SyscallHandler->PreCompile();
 
@@ -922,6 +921,9 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
   if (auto HostCode = Thread->LookupCache->FindBlock(Thread, GuestRIP, LookupCache::LookupCaller::Dispatch)) {
     return HostCode;
   }
+
+  // JIT time covers decode, disk cache and compile, not lookups that find the block.
+  FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedJITTime);
 
   Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
 

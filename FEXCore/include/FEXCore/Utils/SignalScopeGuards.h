@@ -2,11 +2,13 @@
 #pragma once
 
 #include <FEXCore/Debug/InternalThreadState.h>
+#include <FEXCore/Utils/SHMStats.h>
 
 #include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <signal.h>
 #ifndef _WIN32
 #include <sys/syscall.h>
@@ -217,6 +219,21 @@ static auto GuardSignalDeferringSection(MutexType& mutex, FEXCore::Core::Interna
   return scope_guard;
 }
 
+// Like GuardSignalDeferringSection with a shared lock, but adds the wait time to WaitStat only when the first try-lock fails.
+template<typename MutexType>
+[[nodiscard]]
+static auto GuardSignalDeferringSharedSectionTimedWait(MutexType& mutex, FEXCore::Core::InternalThreadState* Thread, uint64_t* WaitStat) {
+  struct {
+    std::optional<DeferredSignalRefCountGuard> refcount;
+    std::shared_lock<MutexType> lock;
+  } scope_guard = {DeferredSignalRefCountGuard {Thread}, std::shared_lock<MutexType> {mutex, std::try_to_lock}};
+  if (!scope_guard.lock.owns_lock()) {
+    SHMStats::AccumulationBlock<uint64_t> Wait {WaitStat};
+    scope_guard.lock.lock();
+  }
+  return scope_guard;
+}
+
 // Like GuardSignalDeferringSection but falls back to masking signals when Thread is nullptr
 template<template<typename> class LockType = std::unique_lock, typename MutexType>
 [[nodiscard]]
@@ -264,6 +281,17 @@ template<template<typename> class LockType = std::unique_lock, typename MutexTyp
 [[nodiscard]]
 static inline auto GuardSignalDeferringSectionWithFallback(MutexType& mutex, FEXCore::Core::InternalThreadState* Thread, uint64_t Mask = ~0ULL) {
   return LockType<MutexType> {mutex};
+}
+
+template<typename MutexType>
+[[nodiscard]]
+static inline auto GuardSignalDeferringSharedSectionTimedWait(MutexType& mutex, FEXCore::Core::InternalThreadState* Thread, uint64_t* WaitStat) {
+  std::shared_lock<MutexType> lock {mutex, std::try_to_lock};
+  if (!lock.owns_lock()) {
+    SHMStats::AccumulationBlock<uint64_t> Wait {WaitStat};
+    lock.lock();
+  }
+  return lock;
 }
 
 #endif
