@@ -227,9 +227,14 @@ public:
       return L1Entry.HostCode;
     }
 
-    // L2 and L3 need to be locked
-    uintptr_t HostPtr {};
-    {
+    // A valid entry for another address in the L1 slot means this miss is a conflict, which the hashed table is for.
+    const bool L1Conflict = L1Entry.GuestCode != 0;
+
+    // Try the hashed table, which needs no map lock because callers hold CodeInvalidationMutex shared.
+    uintptr_t HostPtr = FindHashEntry(Address);
+    if (HostPtr) {
+      AddL1Entry(Address, HostPtr);
+    } else {
       auto lk = Shared->AcquireReadLockTimedWait(Thread->ThreadStats ? &Thread->ThreadStats->AccumulatedCacheReadLockTime : nullptr);
 
       if (!DisableL2Cache()) {
@@ -257,7 +262,7 @@ public:
         // Try L3
         auto Entry = Shared->FindBlock(Address, lk);
         if (Entry) {
-          const auto Seen = CacheBlockMapping(Address, *Entry, false, lk);
+          const auto Seen = CacheBlockMapping(Address, *Entry, false, L1Conflict, lk);
           HostPtr = Entry->HostCode;
           if (Thread->ThreadStats) {
             auto Stats = Thread->ThreadStats;
@@ -376,12 +381,12 @@ public:
 
     // There is no need to update L1 or L2, they will get updated on first lookup
     // However, adding to L1 here increases performance
-    CacheBlockMapping(Address, Entry, true, lk);
+    CacheBlockMapping(Address, Entry, true, false, lk);
   }
 
   // Points this thread's L1 and L2 entries for Address at the current map entry.
   void RefreshBlockMapping(uint64_t Address, const GuestToHostMap::BlockEntry& Entry, const LookupCacheWriteLockToken& lk) {
-    CacheBlockMapping(Address, Entry, false, lk);
+    CacheBlockMapping(Address, Entry, false, false, lk);
   }
 
   // Invalidates L1/L2 for a given guest block
@@ -393,6 +398,13 @@ public:
       // Leave L1Entry.HostCode as is, so that concurrent lookups won't read a null pointer
       // This is a soft guarantee for cross thread invalidation, as atomics are not used
       // and it hasn't been thoroughly tested
+    }
+
+    // Clear both words, since only the owning thread reads the hashed table and never without the mutex.
+    auto& HashEntry = reinterpret_cast<LookupCacheEntry*>(HashPointer)[HashIndex(Address)];
+    if (HashEntry.GuestCode == Address) {
+      HashEntry.GuestCode = 0;
+      HashEntry.HostCode = 0;
     }
 
     if (!DisableL2Cache()) {
@@ -413,6 +425,11 @@ public:
       BlockPointers[PageOffset].GuestCode = 0;
       BlockPointers[PageOffset].HostCode = 0;
     }
+  }
+
+  // Index of the hashed table; the shifts separate targets that share the low 20 bits and so collide in L1.
+  static size_t HashIndex(uint64_t Address) {
+    return (Address ^ (Address >> 4) ^ (Address >> 20)) & (HASH_ENTRIES - 1);
   }
 
   // Invalidates all L1/L2 entries for all guest block that intersect the given range
@@ -466,6 +483,11 @@ public:
   }
 
 private:
+  uintptr_t FindHashEntry(uint64_t Address) const {
+    const auto& HashEntry = reinterpret_cast<const LookupCacheEntry*>(HashPointer)[HashIndex(Address)];
+    return HashEntry.GuestCode == Address ? HashEntry.HostCode : 0;
+  }
+
   void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[GuestAddress & L1PointerMask];
     L1Entry.GuestCode = GuestAddress;
@@ -475,7 +497,8 @@ private:
   enum class SeenBefore { No, Yes, Unknown };
 
   // Returns whether this thread had cached the address before, which tells a refetch from a first touch.
-  SeenBefore CacheBlockMapping(uint64_t Address, const GuestToHostMap::BlockEntry& Entry, bool L1Only, const LookupCacheBaseLockToken& lk) {
+  SeenBefore CacheBlockMapping(uint64_t Address, const GuestToHostMap::BlockEntry& Entry, bool L1Only, bool FillHash,
+                               const LookupCacheBaseLockToken& lk) {
     SeenBefore Seen = Entry.CodePages.empty() ? SeenBefore::Unknown : SeenBefore::Yes;
     for (const auto& CodePage : Entry.CodePages) {
       if (CachedCodePages[CodePage >> 12].insert(Address).second) {
@@ -485,6 +508,13 @@ private:
 
     // Do L1
     AddL1Entry(Address, Entry.HostCode);
+
+    // Written only here after CachedCodePages holds the address; new entries only on L1 conflicts, else only a refresh.
+    auto& HashEntry = reinterpret_cast<LookupCacheEntry*>(HashPointer)[HashIndex(Address)];
+    if (FillHash || HashEntry.GuestCode == Address) {
+      HashEntry.GuestCode = Address;
+      HashEntry.HostCode = Entry.HostCode;
+    }
 
     if (!DisableL2Cache() && !L1Only) {
       // Do ful map
@@ -503,7 +533,7 @@ private:
         if (!NewPageBacking) {
           // Couldn't allocate, clear L2 and retry
           ClearL2Cache(lk);
-          CacheBlockMapping(FullAddress, Entry, false, lk);
+          CacheBlockMapping(FullAddress, Entry, false, FillHash, lk);
           return Seen;
         }
         Pointers[Address] = NewPageBacking;
@@ -542,6 +572,9 @@ private:
   uintptr_t L1Pointer;
   uintptr_t L1PointerMask;
 
+  // Per-thread direct-mapped table of guest to host entries, in its own mapping apart from the L2 page memory.
+  uintptr_t HashPointer;
+
   size_t TotalCacheSize;
 
   // Start with 8k entries in L1 to give 128KB of L1 cache to each thread.
@@ -552,6 +585,9 @@ private:
   constexpr static size_t CODE_SIZE = 128 * 1024 * 1024;
   constexpr static size_t SIZE_PER_PAGE = FEXCore::Utils::FEX_PAGE_SIZE * sizeof(LookupCacheEntry);
   constexpr static size_t MAX_L1_SIZE = MAX_L1_ENTRIES * sizeof(LookupCacheEntry);
+
+  constexpr static size_t HASH_ENTRIES = 64 * 1024; // Must be a power of 2
+  constexpr static size_t HASH_SIZE = HASH_ENTRIES * sizeof(LookupCacheEntry);
 
   size_t AllocateOffset {};
 
