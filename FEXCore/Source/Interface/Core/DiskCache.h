@@ -283,7 +283,8 @@ namespace DiskCache {
   // Revision 4: exit thunks move to the cold end with the tail, JITCodeTail::OffsetToThunks.
   // Revision 5: JITCodeTail without implicit padding, so no stale bytes are stored.
   // Revision 6: exit thunks stay inline after the code, JITCodeTail::OffsetToThunks is gone again.
-  static constexpr uint16_t FormatVersion = 0x8000 | (6 << 8) | 53;
+  // Revision 7: the L1 lookup in indirect block exits indexes with (rip ^ (rip << 4)) & L1Mask.
+  static constexpr uint16_t FormatVersion = 0x8000 | (7 << 8) | 53;
 
   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
 

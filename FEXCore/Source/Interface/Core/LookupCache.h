@@ -201,6 +201,11 @@ public:
   // Which FindBlock call site a lookup comes from, for the live stats.
   enum class LookupCaller { Dispatch, Link, Recheck };
 
+  // The L1 index is ((Address ^ (Address << L1_FOLD_SHIFT)) >> 4) & mask, so 16-byte aligned targets use every slot.
+  constexpr static uint32_t L1_FOLD_SHIFT = 4;
+  // Emitted lookups do the >> 4 for free by ANDing the fold with the mask pre-shifted by the entry size.
+  static_assert(sizeof(LookupCacheEntry) == 16, "The emitted L1 index relies on 16-byte entries");
+
   LookupCache(FEXCore::Context::ContextImpl* CTX, FEXCore::Core::InternalThreadState* Owner = nullptr);
   ~LookupCache();
 
@@ -222,7 +227,7 @@ public:
     }
 
     // Try L1, no lock needed
-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
+    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Index(Address)];
     if (L1Entry.GuestCode == Address) {
       return L1Entry.HostCode;
     }
@@ -392,7 +397,7 @@ public:
   // Invalidates L1/L2 for a given guest block
   void InvalidateCache(uint64_t Address, const LookupCacheWriteLockToken& lk) {
     // Do L1
-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
+    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Index(Address)];
     if (L1Entry.GuestCode == Address) {
       L1Entry.GuestCode = 0;
       // Leave L1Entry.HostCode as is, so that concurrent lookups won't read a null pointer
@@ -488,8 +493,13 @@ private:
     return HashEntry.GuestCode == Address ? HashEntry.HostCode : 0;
   }
 
+  // Must match the EOR and AND emitted in JIT/BranchOps.cpp and Dispatcher/Dispatcher.cpp.
+  uint64_t L1Index(uint64_t Address) const {
+    return ((Address ^ (Address << L1_FOLD_SHIFT)) >> 4) & L1PointerMask;
+  }
+
   void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[GuestAddress & L1PointerMask];
+    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Index(GuestAddress)];
     L1Entry.GuestCode = GuestAddress;
     L1Entry.HostCode = HostCode;
   }
