@@ -150,7 +150,9 @@ SharedCodeBufferManager::SharedCodeBufferManager() {
       MaxSize = std::clamp<size_t>(AlignDown(MiB, 2) * 1024 * 1024, HUGE_PAGE_SIZE, MAX_CODE_SIZE);
     }
   }
-  InitialSize = std::min(INITIAL_CODE_SIZE, MaxSize);
+  // With the disk cache on, start at the maximum size so the 16, 32 and 64 MiB steps do not flush; pages are only used when touched.
+  FEX_CONFIG_OPT(DiskCache, DISKCACHE);
+  InitialSize = DiskCache() ? MaxSize : std::min(INITIAL_CODE_SIZE, MaxSize);
   if (const char* Env = getenv("FEX_CODEBUFFERFULLDELAYUS")) {
     FullDelayUs = strtoul(Env, nullptr, 0);
   }
