@@ -137,39 +137,111 @@ public:
 
   // Get the CodeBuffer that was most recently allocated.
   // This is the only CodeBuffer that data may be written to.
-  fextl::shared_ptr<CodeBuffer> GetLatest();
+  // Thread is the calling thread, a thread that runs no guest code (the code cache validation thread), or nullptr.
+  // Signals are deferred on Thread while the lock is held, or masked when Thread is nullptr.
+  fextl::shared_ptr<CodeBuffer> GetLatest(FEXCore::Core::InternalThreadState* Thread);
 
-  // Allocate a new CodeBuffer with geometric growth up to an internal maximum.
+  // Replace the full buffer Full with a new CodeBuffer with geometric growth up to an internal maximum.
+  // If another thread already replaced Full, the current latest buffer is returned and nothing is allocated.
   // Subsequent calls to GetLatest will point to the returned buffer.
-  fextl::shared_ptr<CodeBuffer> StartLargerCodeBuffer();
+  fextl::shared_ptr<CodeBuffer> StartLargerCodeBuffer(FEXCore::Core::InternalThreadState* Thread, const CodeBuffer* Full);
 
   // Allocate a new CodeBuffer with maximum internal size.
   // Subsequent calls to GetLatest will point to the returned buffer.
-  fextl::shared_ptr<CodeBuffer> StartMaximalCodeBuffer();
+  fextl::shared_ptr<CodeBuffer> StartMaximalCodeBuffer(FEXCore::Core::InternalThreadState* Thread);
+
+  // Lock-free check whether Buffer is still the latest buffer.
+  bool IsLatest(const CodeBuffer& Buffer) const {
+    return Buffer.Generation == LatestGeneration.load(std::memory_order_acquire);
+  }
+
+  // Number of buffers allocated so far, which is also the generation of the latest buffer.
+  uint64_t GetAllocationCount() const {
+    return AllocationCount.load(std::memory_order_relaxed);
+  }
+
+#ifndef _WIN32
+  // Fork handling for the manager lock; called with CodeInvalidationMutex held and before the allocator lock.
+  void LockManagerBeforeFork() {
+    LatestMutex.lock();
+  }
+  void UnlockManagerAfterFork(bool Child) {
+    if (Child) {
+      LatestMutex.StealAndDropActiveLocks();
+    } else {
+      LatestMutex.unlock();
+    }
+  }
+#endif
 
   virtual void OnCodeBufferAllocated(const std::shared_ptr<CodeBuffer>&) {};
 
-  // Largest number of bytes one placement may request; a larger unit can never fit.
-  size_t MaxUsableSize() const;
-
-  // Returns true when the debug option FEX_FORCEFLUSHEVERYN asks for a new buffer before this placement.
-  bool ShouldForceFlush() {
-    return ForceFlushEveryN && (PlacementCount.fetch_add(1, std::memory_order_relaxed) + 1) % ForceFlushEveryN == 0;
+  // Usable bytes of a buffer of the largest size; a unit bigger than this can never be placed.
+  size_t GetMaxCodeBufferUsableSize() const {
+#ifdef _WIN32
+    return MaxSize - FEXCore::Utils::FEX_PAGE_SIZE;
+#else
+    return MaxSize;
+#endif
   }
 
-protected:
-  // Debug options read from the environment only, so the disk cache config hash does not change.
-  size_t InitialCodeSize;
-  size_t MaxCodeSize;
-  uint64_t ForceFlushEveryN {};
-  std::atomic<uint64_t> PlacementCount {};
-  std::atomic<uint64_t> GenerationCounter {};
+  // Returns true when the debug option FEX_FORCEFLUSHEVERYN asks for a new buffer before this placement, counted over all threads.
+  bool ShouldForceFlush() {
+    return GlobalForceFlushEveryN && (PlacementCount.fetch_add(1, std::memory_order_relaxed) + 1) % GlobalForceFlushEveryN == 0;
+  }
+
+  // Test delay in microseconds after a thread finds its buffer full, from FEX_CODEBUFFERFULLDELAYUS.
+  uint32_t GetFullDelayUs() const {
+    return FullDelayUs;
+  }
+
+  // True when FEX_CODEBUFFERLOG asks for a log line per buffer allocation and per full buffer.
+  bool ShouldLogCodeBuffers() const {
+    return LogCodeBuffers;
+  }
+
+  // Counts an exit link whose target was erased (Erased) or replaced by another compile of the same entry since the lookup.
+  void NoteExitLinkRecheck(bool Erased, uint64_t GuestRip, uint64_t Old, uint64_t New) {
+    const auto Count = (Erased ? ExitLinkErased : ExitLinkReplaced).fetch_add(1, std::memory_order_relaxed) + 1;
+    if (LogCodeBuffers) {
+      LogExitLinkRecheck(Erased, GuestRip, Old, New, Count);
+    }
+  }
+
+  uint64_t GetExitLinkErasedCount() const {
+    return ExitLinkErased.load(std::memory_order_relaxed);
+  }
+  uint64_t GetExitLinkReplacedCount() const {
+    return ExitLinkReplaced.load(std::memory_order_relaxed);
+  }
+
+  // Test setting FEX_CODEBUFFERFORCEFLUSHEVERYN: every Nth placement of a thread starts a new buffer, 0 = off.
+  uint32_t GetForceFlushEveryN() const {
+    return ForceFlushEveryN;
+  }
 
 private:
+  // Guards Latest; lock order is lookup cache map lock, then this lock.
+  FEXCore::ForkableUniqueMutex LatestMutex;
   fextl::shared_ptr<CodeBuffer> Latest;
+  std::atomic<uint64_t> LatestGeneration {};
 
-  fextl::shared_ptr<CodeBuffer> AllocateNew(size_t Size);
+  // Must be called with LatestMutex held; the replaced buffer is moved to Replaced so it is freed after the unlock.
+  fextl::shared_ptr<CodeBuffer> AllocateNewLocked(size_t Size, fextl::shared_ptr<CodeBuffer>& Replaced);
 
   bool NameJITBuffers {true};
+
+  size_t InitialSize;
+  size_t MaxSize;
+  uint32_t FullDelayUs {};
+  uint32_t ForceFlushEveryN {};
+  uint64_t GlobalForceFlushEveryN {};
+  std::atomic<uint64_t> PlacementCount {};
+  bool LogCodeBuffers {};
+  std::atomic<uint64_t> AllocationCount {};
+  std::atomic<uint64_t> ExitLinkErased {};
+  std::atomic<uint64_t> ExitLinkReplaced {};
+
+  void LogExitLinkRecheck(bool Erased, uint64_t GuestRip, uint64_t Old, uint64_t New, uint64_t Count);
 };
 } // namespace FEXCore::CPU

@@ -116,6 +116,14 @@ struct GuestToHostMap {
     return &HostCode->second;
   }
 
+  const BlockEntry* FindBlock(uint64_t Address, const LookupCacheWriteLockToken&) {
+    auto HostCode = BlockList.find(Address);
+    if (HostCode == BlockList.end()) {
+      return nullptr;
+    }
+    return &HostCode->second;
+  }
+
   bool Erase(uint64_t Address, const LookupCacheWriteLockToken&) {
     // Sever any links to this block
     auto lower = BlockLinks->lower_bound({Address, nullptr});
@@ -354,6 +362,11 @@ public:
     // There is no need to update L1 or L2, they will get updated on first lookup
     // However, adding to L1 here increases performance
     CacheBlockMapping(Address, Entry, true, lk);
+  }
+
+  // Points this thread's L1 and L2 entries for Address at the current map entry.
+  void RefreshBlockMapping(uint64_t Address, const GuestToHostMap::BlockEntry& Entry, const LookupCacheWriteLockToken& lk) {
+    CacheBlockMapping(Address, Entry, false, lk);
   }
 
   // Invalidates L1/L2 for a given guest block

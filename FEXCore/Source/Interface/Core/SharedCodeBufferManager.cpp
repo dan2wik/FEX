@@ -6,6 +6,7 @@
 #include <FEXCore/Utils/AllocatorHooks.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
+#include <FEXHeaderUtils/Syscalls.h>
 
 #include <algorithm>
 #include <cstdlib>
@@ -27,7 +28,7 @@ static constexpr size_t HUGE_PAGE_SIZE = 2 * 1024 * 1024;
 void* AllocateHugeAlignedCode(size_t Size, int Prot) {
   // Over-allocate by one huge page and trim both ends to get an aligned base.
   const size_t Reserve = Size + HUGE_PAGE_SIZE;
-  auto Raw = FEXCore::Allocator::mmap(nullptr, Reserve, Prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  auto Raw = FEXCore::Allocator::mmap(nullptr, Reserve, Prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (Raw == MAP_FAILED || reinterpret_cast<intptr_t>(Raw) < 0) {
     return nullptr;
   }
@@ -150,26 +151,38 @@ SharedCodeBufferManager::SharedCodeBufferManager() {
     }
     return std::clamp<size_t>(AlignUp(MB * 1024 * 1024, HUGE_PAGE_SIZE), HUGE_PAGE_SIZE, MAX_CODE_SIZE);
   };
-  MaxCodeSize = ReadSizeMB("FEX_MAXCODEBUFFERSIZEMB", MAX_CODE_SIZE);
-  InitialCodeSize = std::min(ReadSizeMB("FEX_INITIALCODEBUFFERSIZEMB", INITIAL_CODE_SIZE), MaxCodeSize);
-  if (const char* Value = getenv("FEX_FORCEFLUSHEVERYN")) {
-    ForceFlushEveryN = strtoull(Value, nullptr, 0);
+  MaxSize = ReadSizeMB("FEX_MAXCODEBUFFERSIZEMB", MAX_CODE_SIZE);
+
+  // Test settings: a smaller maximum buffer in MiB, a delay after a full buffer, and allocation logging.
+  if (const char* Env = getenv("FEX_CODEBUFFERMAXMB")) {
+    const size_t MiB = strtoull(Env, nullptr, 0);
+    if (MiB) {
+      MaxSize = std::clamp<size_t>(AlignDown(MiB, 2) * 1024 * 1024, HUGE_PAGE_SIZE, MAX_CODE_SIZE);
+    }
   }
-  if (MaxCodeSize != MAX_CODE_SIZE || InitialCodeSize != INITIAL_CODE_SIZE || ForceFlushEveryN) {
-    LogMan::Msg::IFmt("Code buffer debug options: initial {} MiB, max {} MiB, force flush every {} placements", InitialCodeSize >> 20,
-                      MaxCodeSize >> 20, ForceFlushEveryN);
+  // With the disk cache on, start at the maximum size so the 16, 32 and 64 MiB steps do not flush; pages are only used when touched.
+  FEX_CONFIG_OPT(DiskCache, DISKCACHE);
+  const size_t DefaultInitialSize = DiskCache() ? MaxSize : std::min(INITIAL_CODE_SIZE, MaxSize);
+  InitialSize = std::min(ReadSizeMB("FEX_INITIALCODEBUFFERSIZEMB", DefaultInitialSize), MaxSize);
+  if (const char* Env = getenv("FEX_FORCEFLUSHEVERYN")) {
+    GlobalForceFlushEveryN = strtoull(Env, nullptr, 0);
+  }
+  if (const char* Env = getenv("FEX_CODEBUFFERFULLDELAYUS")) {
+    FullDelayUs = strtoul(Env, nullptr, 0);
+  }
+  if (const char* Env = getenv("FEX_CODEBUFFERFORCEFLUSHEVERYN")) {
+    ForceFlushEveryN = strtoul(Env, nullptr, 0);
+  }
+  if (const char* Env = getenv("FEX_CODEBUFFERLOG")) {
+    LogCodeBuffers = Env[0] == '1';
+  }
+  if (MaxSize != MAX_CODE_SIZE || InitialSize != DefaultInitialSize || GlobalForceFlushEveryN) {
+    LogMan::Msg::IFmt("Code buffer debug options: initial {} MiB, max {} MiB, force flush every {} placements", InitialSize >> 20,
+                      MaxSize >> 20, GlobalForceFlushEveryN);
   }
 }
 
-size_t SharedCodeBufferManager::MaxUsableSize() const {
-#ifndef _WIN32
-  return MaxCodeSize;
-#else
-  return MaxCodeSize - FEXCore::Utils::FEX_PAGE_SIZE;
-#endif
-}
-
-fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size) {
+fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNewLocked(size_t Size, fextl::shared_ptr<CodeBuffer>& Replaced) {
 #ifndef _WIN32
   // MDWE (Memory-Deny-Write-Execute) is a new Linux 6.3 feature.
   // It's equivalent to systemd's `MemoryDenyWriteExecute` but implemented entirely in the kernel.
@@ -193,37 +206,59 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size) 
 #endif
 
   auto Buffer = fextl::make_shared<CodeBuffer>(Size, NameJITBuffers);
+  Buffer->Generation = AllocationCount.fetch_add(1) + 1;
+  if (LogCodeBuffers) {
+    LogMan::Msg::IFmt("CodeBuffer alloc gen={} size={}KiB", Buffer->Generation, Size / 1024);
+  }
 
   // Set before the buffer is published, so no thread can see generation 0.
-  Buffer->Generation = GenerationCounter.fetch_add(1, std::memory_order_relaxed) + 1;
   Buffer->LookupCache->Generation = Buffer->Generation;
 
-  Latest = Buffer;
+  Replaced = std::exchange(Latest, Buffer);
+  LatestGeneration.store(Buffer->Generation, std::memory_order_release);
 
   OnCodeBufferAllocated(Buffer);
 
   return Buffer;
 }
 
-fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
+void SharedCodeBufferManager::LogExitLinkRecheck(bool Erased, uint64_t GuestRip, uint64_t Old, uint64_t New, uint64_t Count) {
+  LogMan::Msg::IFmt("ExitLink {} tid={} rip={:#x} old={:#x} new={:#x} n={}", Erased ? "erased" : "replaced", FHU::Syscalls::gettid(), GuestRip, Old,
+                    New, Count);
+}
+
+fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest(FEXCore::Core::InternalThreadState* Thread) {
+  fextl::shared_ptr<CodeBuffer> Replaced;
+  auto lk = GuardSignalDeferringSectionWithFallback(LatestMutex, Thread);
   if (!Latest) {
-    AllocateNew(InitialCodeSize);
+    AllocateNewLocked(InitialSize, Replaced);
   }
   return Latest;
 }
 
-fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer() {
+fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer(FEXCore::Core::InternalThreadState* Thread, const CodeBuffer* Full) {
+  fextl::shared_ptr<CodeBuffer> Replaced;
+  auto lk = GuardSignalDeferringSectionWithFallback(LatestMutex, Thread);
   if (!Latest) {
     // Allocate initial CodeBuffer and return it
-    return GetLatest();
+    return AllocateNewLocked(InitialSize, Replaced);
   }
 
-  auto NewCodeBufferSize = GetLatest()->TotalAllocationSize();
-  NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MaxCodeSize);
-  return AllocateNew(NewCodeBufferSize);
+  if (Full && Latest.get() != Full) {
+    // Another thread already replaced the full buffer, so use its replacement instead of allocating a second one.
+    if (LogCodeBuffers) {
+      LogMan::Msg::IFmt("CodeBuffer reuse gen={} for full gen={}", Latest->Generation, Full->Generation);
+    }
+    return Latest;
+  }
+
+  const auto NewCodeBufferSize = std::min<size_t>(Latest->TotalAllocationSize() * 2, MaxSize);
+  return AllocateNewLocked(NewCodeBufferSize, Replaced);
 }
 
-fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartMaximalCodeBuffer() {
-  return AllocateNew(MaxCodeSize);
+fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartMaximalCodeBuffer(FEXCore::Core::InternalThreadState* Thread) {
+  fextl::shared_ptr<CodeBuffer> Replaced;
+  auto lk = GuardSignalDeferringSectionWithFallback(LatestMutex, Thread);
+  return AllocateNewLocked(MaxSize, Replaced);
 }
 } // namespace FEXCore::CPU

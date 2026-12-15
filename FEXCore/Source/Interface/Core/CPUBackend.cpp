@@ -312,8 +312,8 @@ namespace CPU {
   auto CPUBackend::AcquireNewSharedCodeBuffer() -> CodeBuffer* {
     auto PrevCodeBuffer = CurrentCodeBuffer;
 
-    // Resize the code buffer and reallocate our code size
-    CurrentCodeBuffer = SharedCodeBuffers.StartLargerCodeBuffer();
+    // Replace the full buffer, or switch to the buffer another thread already put in its place
+    CurrentCodeBuffer = SharedCodeBuffers.StartLargerCodeBuffer(ThreadState, PrevCodeBuffer.get());
 
     RegisterForSignalHandler(std::move(PrevCodeBuffer));
     return CurrentCodeBuffer.get();
@@ -331,7 +331,10 @@ namespace CPU {
   }
 
   fextl::shared_ptr<CodeBuffer> CPUBackend::CheckCodeBufferUpdate() {
-    auto NewCodeBuffer = SharedCodeBuffers.GetLatest();
+    if (SharedCodeBuffers.IsLatest(*CurrentCodeBuffer)) {
+      return nullptr;
+    }
+    auto NewCodeBuffer = SharedCodeBuffers.GetLatest(ThreadState);
     if (CurrentCodeBuffer != NewCodeBuffer) {
       RegisterForSignalHandler(CurrentCodeBuffer);
       return std::exchange(CurrentCodeBuffer, NewCodeBuffer);

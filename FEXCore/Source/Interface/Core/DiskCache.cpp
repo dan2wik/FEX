@@ -301,6 +301,10 @@ namespace DiskCache {
     }
 
     if (MaxSizeReached || CacheFileSize + Blob.size() >= MaxFileSize) {
+      if (!MaxSizeReached) {
+        LogMan::Msg::IFmt("DiskCache: cache file reached DiskCacheMaxFileSize ({} MiB), new code is no longer stored on disk",
+                          uint64_t(MaxFileSize) >> 20);
+      }
       MaxSizeReached = true;
       return false;
     }
@@ -974,6 +978,9 @@ namespace DiskCache {
     void Run() override {
       struct MesaFOZ::mesa_index_db_file_entry IndexHeader;
       bool DiskSuccess = !StoreDisk || DB->StoreCacheBlob(UniqueKey, LookupKey, Blob, IndexHeader, IndexBlob);
+      if (!DiskSuccess) {
+        Self->NoteStoreDrop(DB->Full() ? StoreDrop::FileFull : StoreDrop::WriteFailed);
+      }
 
       bool KeepEntryInMemory = true;
       // todo possible other lru condition here like entry size?
@@ -1013,6 +1020,13 @@ namespace DiskCache {
       }
     }
   };
+
+  void DiskCache::NoteStoreDrop(StoreDrop Cause) {
+    static constexpr const char* Names[] = {"block not fully decoded", "lookup bucket full", "cache file full", "write failed"};
+    if (StoreDrops[static_cast<uint32_t>(Cause)].fetch_add(1, std::memory_order_relaxed) == 0) {
+      LogMan::Msg::IFmt("DiskCache: first unit not stored on disk: {}", Names[static_cast<uint32_t>(Cause)]);
+    }
+  }
 
   bool DiskCache::Store(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP,
                         uint64_t GuestCodeKey, std::span<const uint8_t> GuestCode, const CPU::CPUBackend::CompiledCode& CompiledCode,
@@ -1165,6 +1179,7 @@ namespace DiskCache {
     const Frontend::Decoder::DecodedBlocks* LastBlock = nullptr;
     for (auto& SubBlock : DecodedBlockInfo->Blocks) {
       if (SubBlock.BlockStatus != Frontend::Decoder::DecodedBlockStatus::SUCCESS) {
+        NoteStoreDrop(StoreDrop::NotDecoded);
         return false;
       }
       if (!CurStartExtent) {
@@ -1255,6 +1270,7 @@ namespace DiskCache {
           It->second.MoreEntries = fextl::make_unique<fextl::multimap<uint64_t, struct IndexEntry>>();
         } else if (It->second.MoreEntries->size() >= LOOKUP_KEY_MAX_BUCKET_DEPTH) {
           FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedDiskCacheStoreDropCount, 1);
+          NoteStoreDrop(StoreDrop::BucketFull);
           return false;
         }
         It->second.MoreEntries->insert({GuestFootprint, std::move(NewEntry)});
@@ -1286,6 +1302,7 @@ namespace DiskCache {
     if (RWCacheDB->Full()) {
       StoreDisk = false;
       FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedDiskCacheStoreDropCount, 1);
+      NoteStoreDrop(StoreDrop::FileFull);
     }
 
     // hand the rest off to the writer thread

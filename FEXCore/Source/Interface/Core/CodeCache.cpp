@@ -298,7 +298,7 @@ template<typename T>
 concept OrderedContainer = requires { typename T::key_compare; };
 
 bool CodeCache::SaveData(Core::InternalThreadState& Thread, int fd, const ExecutableFileSectionInfo& SourceBinary, uint64_t SerializedBaseAddress) {
-  auto CodeBuffer = CTX.GetLatest();
+  auto CodeBuffer = CTX.GetLatest(nullptr);
   auto& LookupCache = *Thread.LookupCache->Shared;
   auto Relocations = Thread.CPUBackend->TakeRelocations(SourceBinary.FileStartVA);
 
@@ -417,10 +417,10 @@ void CodeCache::Validate(const ExecutableFileSectionInfo& Section, fextl::set<ui
     }
   }
 
-  auto NewCodeBuffer = ValidationCTX->GetLatest();
+  auto NewCodeBuffer = ValidationCTX->GetLatest(nullptr);
   while (CachedCode.size_bytes() > NewCodeBuffer->UsableSize()) {
     ValidationCTX->ClearCodeCache(ValidationThread.get());
-    NewCodeBuffer = ValidationCTX->GetLatest();
+    NewCodeBuffer = ValidationCTX->GetLatest(nullptr);
     LogMan::Msg::IFmt("Increased cache validation code buffer size to {} MiB", NewCodeBuffer->TotalAllocationSize() / 1024 / 1024);
   }
 
@@ -811,7 +811,7 @@ bool CodeCache::EnableLoadedSection(Core::InternalThreadState* Thread, MappedCod
   // Register blocks to LookupCache.
   // The host addresses will point into the protected code buffer, so that FEX
   // can lazily apply relocations on first execution of each page.
-  auto CodeBuffer = CTX.GetLatest();
+  auto CodeBuffer = CTX.GetLatest(nullptr);
   {
     FEXCORE_PROFILE_SCOPED("Decode");
     auto& LookupCache = *CodeBuffer->LookupCache;

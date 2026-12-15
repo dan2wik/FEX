@@ -365,7 +365,7 @@ void ContextImpl::SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState
 bool ContextImpl::InitCore() {
   if (CodeCache.IsGeneratingCache || FEXCore::Config::Get_ENABLECODECACHINGWIP()) {
     // Start with a larger code buffer to avoid resizes that would discard code
-    StartMaximalCodeBuffer();
+    StartMaximalCodeBuffer(nullptr);
   }
 
   // Initialize the CPU core signal handlers & DispatcherConfig
@@ -471,11 +471,13 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
       CodeMapWriter->ResetAfterFork();
     }
 
+    UnlockManagerAfterFork(true);
     CodeInvalidationMutex.StealAndDropActiveLocks();
     if (Config.StrictInProcessSplitLocks) {
       StrictSplitLockMutex = 0;
     }
   } else {
+    UnlockManagerAfterFork(false);
     CodeInvalidationMutex.unlock();
     if (Config.StrictInProcessSplitLocks) {
       FEXCore::Utils::SpinWaitLock::unlock(&StrictSplitLockMutex);
@@ -485,6 +487,8 @@ void ContextImpl::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThread
 
 void ContextImpl::LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {
   CodeInvalidationMutex.lock();
+  // Before the allocator lock, because a thread holding the manager lock may call mmap.
+  LockManagerBeforeFork();
   Allocator::LockBeforeFork(Thread);
   if (Config.StrictInProcessSplitLocks) {
     FEXCore::Utils::SpinWaitLock::lock(&StrictSplitLockMutex);

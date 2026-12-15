@@ -566,6 +566,14 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
     return HostCode;
   }
 
+  // Only link inside one buffer, because two buffers can be adjacent mappings within branch range.
+  const auto& Buffer = *static_cast<Arm64JITCore*>(Thread->CPUBackend.get())->CurrentCodeBuffer;
+  const auto BufferBase = reinterpret_cast<uintptr_t>(Buffer.GetBufferBase());
+  const auto BufferEnd = BufferBase + Buffer.UsableSize();
+  if (CallerAddress < BufferBase || CallerAddress >= BufferEnd || HostCode < BufferBase || HostCode >= BufferEnd) {
+    return HostCode;
+  }
+
   uint32_t ExpectedKnownCallMarkerInst = 0;
   ARMEmitter::Emitter ExpectedKnownCallMarkerEmit(reinterpret_cast<uint8_t*>(&ExpectedKnownCallMarkerInst), 4);
   ExpectedKnownCallMarkerEmit.adr(TMP1, 0xC);
@@ -575,6 +583,28 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
 
   // Lock here is necessary to prevent simultaneous linking and delinking
   auto lk = Thread->LookupCache->AcquireWriteLock();
+
+  // The invalidation mutex was dropped after the lookup, so the block may have been erased or replaced since.
+  {
+    auto Ctx = static_cast<Context::ContextImpl*>(Thread->CTX);
+    const auto* Entry = Thread->LookupCache->Shared->FindBlock(GuestRip, lk);
+    if (!Entry) {
+      Ctx->NoteExitLinkRecheck(true, GuestRip, HostCode, 0);
+      Frame->State.rip = GuestRip;
+      return Frame->Pointers.DispatcherLoopTop;
+    }
+
+    if (Entry->HostCode != HostCode) {
+      // Another compile of the same entry replaced the map entry, so use the current one and refresh this thread's L1 and L2.
+      Ctx->NoteExitLinkRecheck(false, GuestRip, HostCode, Entry->HostCode);
+      HostCode = Entry->HostCode;
+      Thread->LookupCache->RefreshBlockMapping(GuestRip, *Entry, lk);
+      BranchOffset = HostCode / 4 - CallerAddress / 4;
+      if (!ARMEmitter::Emitter::IsInt26(BranchOffset) || HostCode < BufferBase || HostCode >= BufferEnd) {
+        return HostCode;
+      }
+    }
+  }
 
   // For non-calls, this would extend into the block's code, however that's fine as an out-of-range adr would never
   // be generated avoiding any false positives.
@@ -656,7 +686,8 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
     Ptrs.RDRANDFallback = reinterpret_cast<uint64_t>(RDRANDFallback);
   }
 
-  CurrentCodeBuffer = SharedCodeBuffers.GetLatest();
+  // The constructor may run on the parent of a new thread, so signals are masked instead of deferred.
+  CurrentCodeBuffer = SharedCodeBuffers.GetLatest(nullptr);
   ThreadState->LookupCache->Shared = CurrentCodeBuffer->LookupCache.get();
 }
 
@@ -667,6 +698,9 @@ void Arm64JITCore::ClearCache() {
 
   auto CodeBuffer = AcquireNewSharedCodeBuffer();
   ThreadState->LookupCache->ChangeGuestToHostMapping(*PrevCodeBuffer, *CodeBuffer->LookupCache, lk);
+  if (SharedCodeBuffers.ShouldLogCodeBuffers()) {
+    LogMan::Msg::IFmt("CodeBuffer full tid={} gen={} -> gen={}", FHU::Syscalls::gettid(), PrevCodeBuffer->Generation, CodeBuffer->Generation);
+  }
 }
 
 Arm64JITCore::~Arm64JITCore() {}
@@ -822,14 +856,14 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
     ThreadState->LookupCache->ChangeGuestToHostMapping(*Prev, *CurrentCodeBuffer->LookupCache, lk);
   }
 
-  // A unit larger than the biggest buffer would make the loop below retry forever, also in builds without asserts.
-  const size_t Requested = AlignUp(Size, 16) + AlignUp(ColdSize, 16);
-  if (Requested > SharedCodeBuffers.MaxUsableSize()) {
-    ERROR_AND_DIE_FMT("JIT unit of {} bytes does not fit a code buffer of {} bytes", Requested, SharedCodeBuffers.MaxUsableSize());
+  // A unit that does not fit an empty buffer of the largest size would retry for ever.
+  if (AlignUp(Size, 16) + AlignUp(ColdSize, 16) > SharedCodeBuffers.GetMaxCodeBufferUsableSize()) {
+    ERROR_AND_DIE_FMT("Code unit of {} bytes does not fit a {} byte code buffer", Size + ColdSize, SharedCodeBuffers.GetMaxCodeBufferUsableSize());
   }
 
-  // Debug option FEX_FORCEFLUSHEVERYN: start a new buffer before every Nth placement.
-  if (SharedCodeBuffers.ShouldForceFlush()) {
+  // Test hooks that start a new buffer every Nth placement: FEX_FORCEFLUSHEVERYN counts all threads, the other counts this thread.
+  const auto N = SharedCodeBuffers.GetForceFlushEveryN();
+  if (SharedCodeBuffers.ShouldForceFlush() || (N && ++ForcedFlushPlacements % N == 0)) {
     CTX->ClearCodeCache(ThreadState);
   }
 
@@ -838,6 +872,10 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
     AllocatedInfo = CurrentCodeBuffer->AtomicAllocateBuffer(Size, ColdSize);
 
     if (AllocatedInfo.BufferAllocationOffset == nullptr) {
+      if (const auto DelayUs = SharedCodeBuffers.GetFullDelayUs()) {
+        // Test hook that widens the window in which several threads see the same full buffer.
+        usleep(DelayUs);
+      }
       // If it didn't fit then clear the buffer and try again.
       // This has the possibility of migrating the SharedCodeBuffer. See above in `Arm64JITCore::ClearCache()`
       CTX->ClearCodeCache(ThreadState);
