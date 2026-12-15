@@ -87,7 +87,7 @@ struct ThreadStats {
   uint64_t AccumulatedLinkLookupCount;
   uint64_t AccumulatedLinkCompileCount;
   uint64_t AccumulatedCompileRecheckCount;
-  // L3 hits, split into blocks this thread had in L1 before (refetch) and blocks with no code pages (unknown).
+  // L3 hits of the CompileBlock lookups (not the linker): blocks in L1 before (refetch) and blocks with no code pages (unknown).
   uint64_t AccumulatedL3HitCount;
   uint64_t AccumulatedL1RefetchCount;
   uint64_t AccumulatedL1NoPagesCount;
@@ -120,11 +120,14 @@ struct ThreadStats {
   uint64_t AccumulatedTrapCount;
   // Disk cache stores dropped because the cache file is full or the lookup bucket is full, not policy rejects.
   uint64_t AccumulatedDiskCacheStoreDropCount;
+  // L3 hits of the block linker lookups, and how many of them were blocks this thread had in L1 before.
+  uint64_t AccumulatedLinkL3HitCount;
+  uint64_t AccumulatedLinkL1RefetchCount;
 };
 
 // Ensure 16-byte alignment to take advantage of ARM single-copy atomicity.
 static_assert(sizeof(ThreadStats) % 16 == 0, "Needs to be 16-byte aligned!");
-static_assert(sizeof(ThreadStats) == 352, "Update the fexstats.py field list when the layout changes");
+static_assert(sizeof(ThreadStats) == 368, "Update the fexstats.py field list when the layout changes");
 
 template<typename T, size_t FlatOffset = 0>
 class AccumulationBlock final {

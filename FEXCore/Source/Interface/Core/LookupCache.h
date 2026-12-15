@@ -243,9 +243,14 @@ public:
           HostPtr = Entry->HostCode;
           if (Thread->ThreadStats) {
             auto Stats = Thread->ThreadStats;
-            ++Stats->AccumulatedL3HitCount;
-            Stats->AccumulatedL1RefetchCount += Seen == SeenBefore::Yes;
-            Stats->AccumulatedL1NoPagesCount += Seen == SeenBefore::Unknown;
+            if (Caller == LookupCaller::Link) {
+              ++Stats->AccumulatedLinkL3HitCount;
+              Stats->AccumulatedLinkL1RefetchCount += Seen == SeenBefore::Yes;
+            } else {
+              ++Stats->AccumulatedL3HitCount;
+              Stats->AccumulatedL1RefetchCount += Seen == SeenBefore::Yes;
+              Stats->AccumulatedL1NoPagesCount += Seen == SeenBefore::Unknown;
+            }
           }
         }
       }
