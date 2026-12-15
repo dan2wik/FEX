@@ -37,6 +37,7 @@ call r9
 
 hlt
 
+align 8
 ptr_t0: dq t0 - $$
 ptr_t1: dq t1 - $$
 
