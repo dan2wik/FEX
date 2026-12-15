@@ -330,6 +330,11 @@ public:
     CacheBlockMapping(Address, Entry, true, lk);
   }
 
+  // Points this thread's L1 and L2 entries for Address at the current map entry.
+  void RefreshBlockMapping(uint64_t Address, const GuestToHostMap::BlockEntry& Entry, const LookupCacheWriteLockToken& lk) {
+    CacheBlockMapping(Address, Entry, false, lk);
+  }
+
   // Invalidates L1/L2 for a given guest block
   void InvalidateCache(uint64_t Address, const LookupCacheWriteLockToken& lk) {
     // Do L1

@@ -136,7 +136,8 @@ public:
 
   // Get the CodeBuffer that was most recently allocated.
   // This is the only CodeBuffer that data may be written to.
-  // Thread must be the calling thread or nullptr; with nullptr, signals are masked while the lock is held.
+  // Thread is the calling thread, a thread that runs no guest code (the code cache validation thread), or nullptr.
+  // Signals are deferred on Thread while the lock is held, or masked when Thread is nullptr.
   fextl::shared_ptr<CodeBuffer> GetLatest(FEXCore::Core::InternalThreadState* Thread);
 
   // Replace the full buffer Full with a new CodeBuffer with geometric growth up to an internal maximum.
@@ -174,9 +175,13 @@ public:
 
   virtual void OnCodeBufferAllocated(const std::shared_ptr<CodeBuffer>&) {};
 
-  // Largest buffer size; a unit bigger than this can never be placed.
-  size_t GetMaxCodeBufferSize() const {
+  // Usable bytes of a buffer of the largest size; a unit bigger than this can never be placed.
+  size_t GetMaxCodeBufferUsableSize() const {
+#ifdef _WIN32
+    return MaxSize - FEXCore::Utils::FEX_PAGE_SIZE;
+#else
     return MaxSize;
+#endif
   }
 
   // Test delay in microseconds after a thread finds its buffer full, from FEX_CODEBUFFERFULLDELAYUS.
@@ -187,6 +192,21 @@ public:
   // True when FEX_CODEBUFFERLOG asks for a log line per buffer allocation and per full buffer.
   bool ShouldLogCodeBuffers() const {
     return LogCodeBuffers;
+  }
+
+  // Counts an exit link whose target was erased (Erased) or replaced by another compile of the same entry since the lookup.
+  void NoteExitLinkRecheck(bool Erased, uint64_t GuestRip, uint64_t Old, uint64_t New) {
+    const auto Count = (Erased ? ExitLinkErased : ExitLinkReplaced).fetch_add(1, std::memory_order_relaxed) + 1;
+    if (LogCodeBuffers) {
+      LogExitLinkRecheck(Erased, GuestRip, Old, New, Count);
+    }
+  }
+
+  uint64_t GetExitLinkErasedCount() const {
+    return ExitLinkErased.load(std::memory_order_relaxed);
+  }
+  uint64_t GetExitLinkReplacedCount() const {
+    return ExitLinkReplaced.load(std::memory_order_relaxed);
   }
 
   // Test setting FEX_CODEBUFFERFORCEFLUSHEVERYN: every Nth placement of a thread starts a new buffer, 0 = off.
@@ -211,5 +231,9 @@ private:
   uint32_t ForceFlushEveryN {};
   bool LogCodeBuffers {};
   std::atomic<uint64_t> AllocationCount {};
+  std::atomic<uint64_t> ExitLinkErased {};
+  std::atomic<uint64_t> ExitLinkReplaced {};
+
+  void LogExitLinkRecheck(bool Erased, uint64_t GuestRip, uint64_t Old, uint64_t New, uint64_t Count);
 };
 } // namespace FEXCore::CPU

@@ -565,13 +565,11 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
   }
 
   // Only link inside one buffer, because two buffers can be adjacent mappings within branch range.
-  {
-    const auto& Buffer = *static_cast<Arm64JITCore*>(Thread->CPUBackend.get())->CurrentCodeBuffer;
-    const auto Base = reinterpret_cast<uintptr_t>(Buffer.GetBufferBase());
-    const auto End = Base + Buffer.UsableSize();
-    if (CallerAddress < Base || CallerAddress >= End || HostCode < Base || HostCode >= End) {
-      return HostCode;
-    }
+  const auto& Buffer = *static_cast<Arm64JITCore*>(Thread->CPUBackend.get())->CurrentCodeBuffer;
+  const auto BufferBase = reinterpret_cast<uintptr_t>(Buffer.GetBufferBase());
+  const auto BufferEnd = BufferBase + Buffer.UsableSize();
+  if (CallerAddress < BufferBase || CallerAddress >= BufferEnd || HostCode < BufferBase || HostCode >= BufferEnd) {
+    return HostCode;
   }
 
   uint32_t ExpectedKnownCallMarkerInst = 0;
@@ -586,10 +584,23 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
 
   // The invalidation mutex was dropped after the lookup, so the block may have been erased or replaced since.
   {
+    auto Ctx = static_cast<Context::ContextImpl*>(Thread->CTX);
     const auto* Entry = Thread->LookupCache->Shared->FindBlock(GuestRip, lk);
-    if (!Entry || Entry->HostCode != HostCode) {
+    if (!Entry) {
+      Ctx->NoteExitLinkRecheck(true, GuestRip, HostCode, 0);
       Frame->State.rip = GuestRip;
       return Frame->Pointers.DispatcherLoopTop;
+    }
+
+    if (Entry->HostCode != HostCode) {
+      // Another compile of the same entry replaced the map entry, so use the current one and refresh this thread's L1 and L2.
+      Ctx->NoteExitLinkRecheck(false, GuestRip, HostCode, Entry->HostCode);
+      HostCode = Entry->HostCode;
+      Thread->LookupCache->RefreshBlockMapping(GuestRip, *Entry, lk);
+      BranchOffset = HostCode / 4 - CallerAddress / 4;
+      if (!ARMEmitter::Emitter::IsInt26(BranchOffset) || HostCode < BufferBase || HostCode >= BufferEnd) {
+        return HostCode;
+      }
     }
   }
 
@@ -843,8 +854,8 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
   }
 
   // A unit that does not fit an empty buffer of the largest size would retry for ever.
-  if (AlignUp(Size, 16) + AlignUp(ColdSize, 16) > SharedCodeBuffers.GetMaxCodeBufferSize()) {
-    ERROR_AND_DIE_FMT("Code unit of {} bytes does not fit a {} byte code buffer", Size + ColdSize, SharedCodeBuffers.GetMaxCodeBufferSize());
+  if (AlignUp(Size, 16) + AlignUp(ColdSize, 16) > SharedCodeBuffers.GetMaxCodeBufferUsableSize()) {
+    ERROR_AND_DIE_FMT("Code unit of {} bytes does not fit a {} byte code buffer", Size + ColdSize, SharedCodeBuffers.GetMaxCodeBufferUsableSize());
   }
 
   // Test hook that starts a new buffer every Nth placement, as if the buffer were full.

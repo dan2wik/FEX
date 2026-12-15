@@ -6,6 +6,7 @@
 #include <FEXCore/Utils/AllocatorHooks.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
+#include <FEXHeaderUtils/Syscalls.h>
 
 #include <algorithm>
 #include <cstdlib>
@@ -196,6 +197,11 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNewLocked(size_t 
   OnCodeBufferAllocated(Buffer);
 
   return Buffer;
+}
+
+void SharedCodeBufferManager::LogExitLinkRecheck(bool Erased, uint64_t GuestRip, uint64_t Old, uint64_t New, uint64_t Count) {
+  LogMan::Msg::IFmt("ExitLink {} tid={} rip={:#x} old={:#x} new={:#x} n={}", Erased ? "erased" : "replaced", FHU::Syscalls::gettid(), GuestRip, Old,
+                    New, Count);
 }
 
 fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest(FEXCore::Core::InternalThreadState* Thread) {
