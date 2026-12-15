@@ -15,6 +15,7 @@ xor r14, r14
 lea rax, [rel A]
 jmp rax
 
+align 8
 tab:
 dq P1 - tab, P2 - tab, P3 - tab, P4 - tab
 
