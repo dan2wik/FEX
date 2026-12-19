@@ -6,9 +6,7 @@
 }
 %endif
 
-; Indirect branches to targets that share an L1 lookup cache slot must still reach the right block.
-; At the 8K-entry L1, t0/t1 share a slot when the index is the low address bits, t0/t2 share one with the (rip ^ (rip >> 4)) hash.
-; t2/t3 are in the same 16 bytes.
+; Branches to targets sharing an 8K-entry L1 slot by low bits (t0/t1) or by the rip hash (t0/t2) must reach the right block.
 
 mov rsp, 0xe8000000
 

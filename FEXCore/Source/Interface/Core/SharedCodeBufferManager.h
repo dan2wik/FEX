@@ -137,12 +137,10 @@ public:
 
   // Get the CodeBuffer that was most recently allocated.
   // This is the only CodeBuffer that data may be written to.
-  // Thread is the calling thread, a thread that runs no guest code (the code cache validation thread), or nullptr.
-  // Signals are deferred on Thread while the lock is held, or masked when Thread is nullptr.
+  // Thread may be nullptr or a thread that runs no guest code, and signals are deferred or masked while the lock is held.
   fextl::shared_ptr<CodeBuffer> GetLatest(FEXCore::Core::InternalThreadState* Thread);
 
-  // Replace the full buffer Full with a new CodeBuffer with geometric growth up to an internal maximum.
-  // If another thread already replaced Full, the current latest buffer is returned and nothing is allocated.
+  // Replace Full with a larger CodeBuffer, or return the latest buffer without allocating if another thread already replaced it.
   // Subsequent calls to GetLatest will point to the returned buffer.
   fextl::shared_ptr<CodeBuffer> StartLargerCodeBuffer(FEXCore::Core::InternalThreadState* Thread, const CodeBuffer* Full);
 

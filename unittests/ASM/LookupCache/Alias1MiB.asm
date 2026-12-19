@@ -11,8 +11,7 @@
 }
 %endif
 
-; Two indirect call targets 1 MiB apart share an L1 slot at every L1 size, so each call misses L1.
-; The second pass runs after L1 and the hashed table are warm and must give the same sum.
+; Two call targets 1 MiB apart share an L1 slot at every L1 size, and a second pass with warm L1 and hashed table must give the same sum.
 
 mov rsp, 0xe8000000
 

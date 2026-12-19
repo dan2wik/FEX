@@ -12,8 +12,7 @@
 }
 %endif
 
-; Two indirect call targets 1 MiB apart miss L1 on every call and are served by the hashed lookup table.
-; The first target is made non-executable, rewritten and made executable again, and the next calls must run the new code.
+; After the first of two targets 1 MiB apart is made non-executable, rewritten and made executable, calls must run the new code.
 
 mov rsp, 0xe8000000
 

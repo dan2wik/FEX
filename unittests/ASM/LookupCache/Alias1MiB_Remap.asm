@@ -12,8 +12,7 @@
 }
 %endif
 
-; Two indirect call targets 1 MiB apart miss L1 on every call and are served by the hashed lookup table.
-; Each target page is unmapped and mapped again at the same address with new code, and the next calls must run it.
+; After each of two call targets 1 MiB apart is unmapped and mapped again with new code, the next calls must run it.
 
 mov rsp, 0xe8000000
 

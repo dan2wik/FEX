@@ -8,8 +8,7 @@
 }
 %endif
 
-; Three copies of one function that differ only in immediates, displacements and branch offsets.
-; With the disk cache enabled, the later copies reuse the host code of the first copy, patched with their own values.
+; Three copies of one function differ only in operands, so with the disk cache on the later copies reuse the first copy's patched host code.
 
 ; Arguments: imm64, imm32, disp32, data label, mov imm32, cmp imm8
 %macro PATCHED_BODY 6

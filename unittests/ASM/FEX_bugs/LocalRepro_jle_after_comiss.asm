@@ -9,8 +9,7 @@
 }
 %endif
 
-; Repro for review finding: FoldBranch maps JLE after comiss to Arm LE on raw fcmp flags.
-; After comiss with a < b, x86 sets CF=1 and ZF=SF=OF=0, so JLE (ZF=1 or SF!=OF) is not taken.
+; FoldBranch must not map JLE after comiss with a < b (CF=1, ZF=SF=OF=0) to Arm LE on raw fcmp flags, because JLE is not taken.
 mov rsp, 0xe8000000
 xor eax, eax
 xor ebx, ebx

@@ -8,10 +8,7 @@
 }
 %endif
 
-; An SMC write must drop an L1 entry that the dispatcher filled after an L2 hit.
-; This fails if the JIT and LookupCache::L1Index compute different L1 slots.
-; t0 and t1 are 0x20000 apart, so they share an L1 slot at the 8K-entry size.
-; Address bits 4-16 of t0 are not zero, so the folded and the plain index give different slots.
+; An SMC write to t0 must drop the L1 entry that the dispatcher filled after an L2 hit.
 
 mov rsp, 0xe0001000
 

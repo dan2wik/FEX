@@ -16,9 +16,7 @@
 }
 %endif
 
-; Two indirect call targets 1 MiB apart miss L1 on every call and are served by the hashed lookup table.
-; The first target is then rewritten by a store, by mprotect and a store, and by munmap and mmap2, and each pass must run the new code.
-; Pass sums are kept at 0x10200000 because the syscalls use most registers.
+; Each rewrite of the first of two call targets 1 MiB apart, by store, mprotect, or munmap and mmap2, must run the new code.
 
 mov esp, 0xe000_1000
 

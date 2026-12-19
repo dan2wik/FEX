@@ -12,8 +12,7 @@
 }
 %endif
 
-; Two indirect call targets 1 MiB apart miss L1 on every call and are served by the hashed lookup table.
-; Each target is then rewritten by a store to its code, and the next calls must run the new code.
+; After each of two call targets 1 MiB apart is rewritten by a store, the next calls must run the new code.
 
 mov rsp, 0xe8000000
 
