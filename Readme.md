@@ -1,4 +1,19 @@
-[中文](https://github.com/FEX-Emu/FEX/blob/main/docs/Readme_CN.md)
+# Steam frame vrchat tune of VRChat.
+
+This is a mostly vibe coded fork of FEX including EAC compat work from {StonkGuy}(https://github.com/StonkGuy/FEX).
+The primary goal of this fork was to improve the performance of specifically vrchat, running specifically on the steam frame, but other games should see large improvements too.
+The stock FEX seemed to be bound by cache size and memory access latency so that was the primary focus of most of the optimizations.
+
+In addition to running this fork of FEX, I would also recommend having VRChat's primary thread pinned to the frame's X4 CPU.
+With FEX + the main thread pinned, I have found myself GPU bound in 90%+ of the worlds I visit.
+The GPU performance issues can be reduced to an extent with DFR and FOV reduction, but some world shaders will be heavy regardless of screen resolution.
+
+Compile with +avoid-ldapur as this is slow on the X4.
+
+
+I might update this readme more later.
+Original readme continues below.
+
 # FEX: Emulate x86 Programs on ARM64
 FEX allows you to run x86 applications on ARM64 Linux devices, similar to qemu-user and box64.
 It offers broad compatibility with both 32-bit and 64-bit binaries, and it can be used alongside Wine/Proton to play Windows games.
