@@ -1,6 +1,6 @@
 # Steam frame vrchat tune of FEX.
 
-This is a mostly vibe coded fork of FEX including EAC compat work from {StonkGuy}(https://github.com/StonkGuy/FEX).
+This is a mostly vibe coded fork of FEX including EAC compat work from [StonkGuy](https://github.com/StonkGuy/FEX).
 The primary goal of this fork was to improve the performance of specifically vrchat, running specifically on the steam frame, but other games should see large improvements too.
 The stock FEX seemed to be bound by cache size and memory access latency so that was the primary focus of most of the optimizations.
 
