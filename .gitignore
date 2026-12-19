@@ -14,3 +14,6 @@ out/
 .idea/
 CMakeLists.txt.user
 result
+
+# Local notes, results and tools; kept in their own local repo, never pushed.
+LocalNotes/
