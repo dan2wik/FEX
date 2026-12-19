@@ -1,4 +1,4 @@
-# Steam frame vrchat tune of VRChat.
+# Steam frame vrchat tune of FEX.
 
 This is a mostly vibe coded fork of FEX including EAC compat work from {StonkGuy}(https://github.com/StonkGuy/FEX).
 The primary goal of this fork was to improve the performance of specifically vrchat, running specifically on the steam frame, but other games should see large improvements too.
